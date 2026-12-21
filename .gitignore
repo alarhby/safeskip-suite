@@ -1,0 +1,17 @@
+# Dependencies & Build Outputs
+node_modules/
+web-app/dist/
+web-app/data/uploads/
+
+# Android / Gradle
+mobile-android/.gradle/
+mobile-android/build/
+mobile-android/app/build/
+mobile-android/local.properties
+*.iml
+.idea/
+
+# OS & Logs & Release Binaries
+.DS_Store
+*.log
+*.apk

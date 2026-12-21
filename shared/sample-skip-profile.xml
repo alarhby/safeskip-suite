@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<safeskip version="1.0" xmlns="https://safeskip.app/schema/v1" createdAt="2026-12-21T10:00:00Z" updatedAt="2026-12-21T10:00:00Z">
+  <video>
+    <id>vid_bbb_001</id>
+    <title>Big Buck Bunny — عرض تجريبي للتخطي التلقائي</title>
+    <source type="mp4">https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4</source>
+    <duration>596.47</duration>
+    <thumbnail>https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/BigBuckBunny.jpg</thumbnail>
+    <description>فيلم قصير مفتوح المصدر لاختبار تخطي المقدمة والإعلانات والمشاهد المحددة بسلاسة.</description>
+  </video>
+  <settings>
+    <defaultAction>skip</defaultAction>
+    <smoothTransitionMs>180</smoothTransitionMs>
+    <showSkipNotification>true</showSkipNotification>
+  </settings>
+  <intervals>
+    <interval id="int_intro_1" enabled="true">
+      <start>5.000</start>
+      <end>18.500</end>
+      <category>intro</category>
+      <action>skip</action>
+      <label>مقدمة الشارة الافتتاحية</label>
+      <severity>low</severity>
+    </interval>
+    <interval id="int_ad_2" enabled="true">
+      <start>35.000</start>
+      <end>48.000</end>
+      <category>ad</category>
+      <action>skip</action>
+      <label>فاصل إعلاني تجريبي</label>
+      <severity>medium</severity>
+    </interval>
+    <interval id="int_sensitive_3" enabled="true">
+      <start>75.000</start>
+      <end>86.000</end>
+      <category>sensitive</category>
+      <action>blur</action>
+      <label>مشهد يتطلب تمويه بصري</label>
+      <severity>high</severity>
+    </interval>
+    <interval id="int_profanity_4" enabled="true">
+      <start>110.000</start>
+      <end>118.000</end>
+      <category>profanity</category>
+      <action>mute</action>
+      <label>مقطع صوتي مكتوم تلقائياً</label>
+      <severity>medium</severity>
+    </interval>
+  </intervals>
+</safeskip>

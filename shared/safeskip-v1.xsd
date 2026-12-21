@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="https://safeskip.app/schema/v1"
+           xmlns:ss="https://safeskip.app/schema/v1"
+           elementFormDefault="qualified">
+
+  <xs:element name="safeskip">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="video" type="ss:VideoType"/>
+        <xs:element name="settings" type="ss:SettingsType" minOccurs="0"/>
+        <xs:element name="intervals" type="ss:IntervalsType"/>
+      </xs:sequence>
+      <xs:attribute name="version" type="xs:string" use="required" fixed="1.0"/>
+      <xs:attribute name="createdAt" type="xs:dateTime" use="optional"/>
+      <xs:attribute name="updatedAt" type="xs:dateTime" use="optional"/>
+    </xs:complexType>
+  </xs:element>
+
+  <xs:complexType name="VideoType">
+    <xs:sequence>
+      <xs:element name="id" type="xs:string"/>
+      <xs:element name="title" type="xs:string"/>
+      <xs:element name="source">
+        <xs:complexType>
+          <xs:simpleContent>
+            <xs:extension base="xs:string">
+              <xs:attribute name="type" use="required">
+                <xs:simpleType>
+                  <xs:restriction base="xs:string">
+                    <xs:enumeration value="mp4"/>
+                    <xs:enumeration value="hls"/>
+                    <xs:enumeration value="youtube"/>
+                    <xs:enumeration value="vimeo"/>
+                    <xs:enumeration value="gdrive"/>
+                    <xs:enumeration value="dropbox"/>
+                    <xs:enumeration value="local"/>
+                  </xs:restriction>
+                </xs:simpleType>
+              </xs:attribute>
+            </xs:extension>
+          </xs:simpleContent>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="duration" type="xs:decimal" minOccurs="0"/>
+      <xs:element name="thumbnail" type="xs:string" minOccurs="0"/>
+      <xs:element name="description" type="xs:string" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="SettingsType">
+    <xs:sequence>
+      <xs:element name="defaultAction" type="ss:ActionType" default="skip" minOccurs="0"/>
+      <xs:element name="smoothTransitionMs" type="xs:nonNegativeInteger" default="180" minOccurs="0"/>
+      <xs:element name="showSkipNotification" type="xs:boolean" default="true" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="IntervalsType">
+    <xs:sequence>
+      <xs:element name="interval" type="ss:IntervalType" minOccurs="0" maxOccurs="unbounded"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="IntervalType">
+    <xs:sequence>
+      <xs:element name="start" type="xs:decimal"/>
+      <xs:element name="end" type="xs:decimal"/>
+      <xs:element name="category" type="ss:CategoryType"/>
+      <xs:element name="action" type="ss:ActionType"/>
+      <xs:element name="label" type="xs:string" minOccurs="0"/>
+      <xs:element name="severity" type="ss:SeverityType" default="medium" minOccurs="0"/>
+    </xs:sequence>
+    <xs:attribute name="id" type="xs:string" use="required"/>
+    <xs:attribute name="enabled" type="xs:boolean" default="true"/>
+  </xs:complexType>
+
+  <xs:simpleType name="CategoryType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="ad"/>
+      <xs:enumeration value="sensitive"/>
+      <xs:enumeration value="violence"/>
+      <xs:enumeration value="profanity"/>
+      <xs:enumeration value="intro"/>
+      <xs:enumeration value="outro"/>
+      <xs:enumeration value="custom"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="ActionType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="skip"/>
+      <xs:enumeration value="mute"/>
+      <xs:enumeration value="blur"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="SeverityType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="low"/>
+      <xs:enumeration value="medium"/>
+      <xs:enumeration value="high"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>

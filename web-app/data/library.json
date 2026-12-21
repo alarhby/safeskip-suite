@@ -1,0 +1,126 @@
+[
+  {
+    "id": "vid_bbb_001",
+    "title": "Big Buck Bunny — عرض تجريبي للتخطي التلقائي",
+    "sourceType": "mp4",
+    "sourceUrl": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+    "duration": 596.47,
+    "thumbnail": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/BigBuckBunny.jpg",
+    "description": "فيلم رسوم متحركة مفتوح المصدر جاهز لاختبار التخطي التلقائي للمقدمة والإعلانات والتمويه وكتم الصوت.",
+    "createdAt": "2026-12-21T10:00:00Z",
+    "updatedAt": "2026-12-21T10:00:00Z",
+    "settings": {
+      "defaultAction": "skip",
+      "smoothTransitionMs": 180,
+      "showSkipNotification": true
+    },
+    "intervals": [
+      {
+        "id": "int_intro_1",
+        "start": 5,
+        "end": 18.5,
+        "category": "intro",
+        "action": "skip",
+        "label": "مقدمة الشارة الافتتاحية",
+        "severity": "low",
+        "enabled": true
+      },
+      {
+        "id": "int_ad_2",
+        "start": 35,
+        "end": 48,
+        "category": "ad",
+        "action": "skip",
+        "label": "فاصل إعلاني تجريبي",
+        "severity": "medium",
+        "enabled": true
+      },
+      {
+        "id": "int_sensitive_3",
+        "start": 75,
+        "end": 86,
+        "category": "sensitive",
+        "action": "blur",
+        "label": "مشهد يتطلب تمويه بصري",
+        "severity": "high",
+        "enabled": true
+      },
+      {
+        "id": "int_profanity_4",
+        "start": 110,
+        "end": 118,
+        "category": "profanity",
+        "action": "mute",
+        "label": "مقطع صوتي مكتوم تلقائياً",
+        "severity": "medium",
+        "enabled": true
+      }
+    ]
+  },
+  {
+    "id": "vid_sintel_002",
+    "title": "Sintel — بث مباشر MP4 مع فترات تخطي",
+    "sourceType": "mp4",
+    "sourceUrl": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4",
+    "duration": 888,
+    "thumbnail": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/Sintel.jpg",
+    "description": "فيلم سينمائي قصير من استوديو Blender يوضح تخطي مشاهد العنف والشارات الختامية.",
+    "createdAt": "2026-12-21T10:05:00Z",
+    "updatedAt": "2026-12-21T10:05:00Z",
+    "settings": {
+      "defaultAction": "skip",
+      "smoothTransitionMs": 180,
+      "showSkipNotification": true
+    },
+    "intervals": [
+      {
+        "id": "int_sintel_1",
+        "start": 10,
+        "end": 24,
+        "category": "intro",
+        "action": "skip",
+        "label": "شارة البداية",
+        "severity": "low",
+        "enabled": true
+      },
+      {
+        "id": "int_sintel_2",
+        "start": 92,
+        "end": 108,
+        "category": "violence",
+        "action": "skip",
+        "label": "مشهد قتال غير مرغوب",
+        "severity": "high",
+        "enabled": true
+      }
+    ]
+  },
+  {
+    "id": "vid_hls_003",
+    "title": "بث HLS متكيف (.m3u8) — اختبار البث السحابي",
+    "sourceType": "hls",
+    "sourceUrl": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+    "duration": 634,
+    "thumbnail": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/TearsOfSteel.jpg",
+    "description": "مثال لبث HLS سحابي متكيف الجودة مع ملف XML لتجاوز الإعلانات تلقائياً.",
+    "createdAt": "2026-12-21T10:10:00Z",
+    "updatedAt": "2026-12-21T10:10:00Z",
+    "settings": {
+      "defaultAction": "skip",
+      "smoothTransitionMs": 180,
+      "showSkipNotification": true
+    },
+    "intervals": [
+      {
+        "id": "int_hls_1",
+        "start": 8,
+        "end": 20,
+        "category": "ad",
+        "action": "skip",
+        "label": "إعلان بداية البث",
+        "severity": "medium",
+        "enabled": true
+      }
+    ]
+  }
+]

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<safeskip version="1.0" xmlns="https://safeskip.app/schema/v1" createdAt="2026-12-21T10:10:00Z" updatedAt="2026-12-21T10:10:00Z">
+  <video>
+    <id>vid_hls_003</id>
+    <title>بث HLS متكيف (.m3u8) — اختبار البث السحابي</title>
+    <source type="hls">https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8</source>
+    <duration>634.00</duration>
+    <thumbnail>https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/TearsOfSteel.jpg</thumbnail>
+    <description>مثال لبث HLS سحابي متكيف الجودة مع ملف XML لتجاوز الإعلانات تلقائياً.</description>
+  </video>
+  <settings>
+    <defaultAction>skip</defaultAction>
+    <smoothTransitionMs>180</smoothTransitionMs>
+    <showSkipNotification>true</showSkipNotification>
+  </settings>
+  <intervals>
+    <interval id="int_hls_1" enabled="true">
+      <start>8.000</start>
+      <end>20.000</end>
+      <category>ad</category>
+      <action>skip</action>
+      <label>إعلان بداية البث</label>
+      <severity>medium</severity>
+    </interval>
+  </intervals>
+</safeskip>
