@@ -11,7 +11,8 @@ mobile-android/local.properties
 *.iml
 .idea/
 
-# OS & Logs & Release Binaries
+# OS & Logs & Build Binaries
 .DS_Store
 *.log
 *.apk
+!releases/*.apk
