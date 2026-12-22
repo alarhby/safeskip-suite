@@ -1,6 +1,7 @@
 package app.safeskip.player.ui
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
@@ -14,6 +15,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +48,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -179,7 +182,7 @@ private object MediaSnifferRules {
      */
     fun shouldProbeAsPotentialVideo(url: String, headers: Map<String, String>): Boolean {
         val lower = url.lowercase()
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null != null
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
         if (isBlockedAdHost(lower)) return false
         val pathOnly = lower.substringBefore('?').substringBefore('#')
         if (ignoredExtensions.any { pathOnly.endsWith(it) }) return false
@@ -311,27 +314,44 @@ fun WebBrowserScreen(
     onAddToPlaylist: (playlistId: String, item: SafeSkipProfile) -> Unit,
     onCreatePlaylist: (name: String) -> Unit,
 ) {
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val probeScope = remember { CoroutineScope(Dispatchers.IO) }
     val probedUrls = remember { ConcurrentHashMap.newKeySet<String>() }
+    val browserPrefs = remember { context.getSharedPreferences("safeskip_browser_prefs", Context.MODE_PRIVATE) }
+    val initialUrl = remember {
+        browserPrefs.getString("last_url", null)?.takeIf { it.startsWith("http") } ?: "https://animee4up.com"
+    }
 
-    var addressInput by remember { mutableStateOf("https://animee4up.com") }
-    var currentPageUrl by remember { mutableStateOf("https://animee4up.com") }
+    var addressInput by remember { mutableStateOf(initialUrl) }
+    var currentPageUrl by remember { mutableStateOf(initialUrl) }
     var currentPageTitle by remember { mutableStateOf("") }
     var loadProgress by remember { mutableIntStateOf(0) }
     var adBlockerEnabled by remember { mutableStateOf(true) }
     var blockedPopupsCount by remember { mutableIntStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var castButtonRef by remember { mutableStateOf<MediaRouteButton?>(null) }
 
     val detectedVideos = remember { mutableStateListOf<DetectedWebVideo>() }
     var showDetectedSheet by remember { mutableStateOf(false) }
     var pendingSaveProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
+    fun persistLastUrl(url: String) {
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            browserPrefs.edit().putString("last_url", url).apply()
+        }
+    }
+
     fun clearDetectedForNewPage() {
         detectedVideos.clear()
         probedUrls.clear()
+    }
+
+    BackHandler(enabled = webViewRef?.canGoBack() == true) {
+        clearDetectedForNewPage()
+        webViewRef?.goBack()
     }
 
     fun buildHeaders(rawUrl: String, requestHeaders: Map<String, String>): Map<String, String> {
@@ -533,6 +553,7 @@ fun WebBrowserScreen(
                                 )
                                 MediaRouteButton(themedCtx).apply {
                                     CastButtonFactory.setUpMediaRouteButton(ctx.applicationContext, this)
+                                    castButtonRef = this
                                 }
                             },
                             modifier = Modifier.size(36.dp),
@@ -676,6 +697,7 @@ fun WebBrowserScreen(
                                     mainHandler.post { clearDetectedForNewPage() }
                                     currentPageUrl = url
                                     addressInput = url
+                                    persistLastUrl(url)
                                 }
                             }
 
@@ -787,10 +809,16 @@ fun WebBrowserScreen(
                                 val prof = toProfile(vid)
                                 val started = castController.castOrQueueProfile(prof)
                                 showDetectedSheet = false
-                                statusMessage = if (started) {
-                                    "جارٍ البث مباشرة إلى ${castState.deviceName ?: "التلفاز"} — يمكنك متابعة التصفح بحرية"
+                                if (started) {
+                                    statusMessage = "جارٍ البث مباشرة إلى ${castState.deviceName ?: "التلفاز"} — يمكنك متابعة التصفح بحرية"
                                 } else {
-                                    "تم تجهيز الفيديو للبث — اضغط أيقونة البث بالأعلى لاختيار التلفاز"
+                                    statusMessage = "اختر التلفاز لبدء البث تلقائياً..."
+                                    mainHandler.postDelayed({
+                                        val opened = runCatching { castButtonRef?.showDialog() == true }.getOrDefault(false)
+                                        if (!opened) {
+                                            SafeSkipCastController.openSystemWirelessCastSettings(context)
+                                        }
+                                    }, 180L)
                                 }
                             },
                             onAddToPlaylist = {

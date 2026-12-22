@@ -193,9 +193,10 @@ fun XmlEditorScreen(
         timelineZoom = next
     }
 
-    // Compute visible timeline window [windowStartMs, windowEndMs]
-    val safeDurationMs = durationMs.coerceAtLeast(1_000L)
-    val visibleSpanMs = (safeDurationMs.toFloat() / timelineZoom).toLong().coerceIn(2_000L, safeDurationMs)
+    // Compute visible timeline window [windowStartMs, windowEndMs] safely (never empty range!)
+    val safeDurationMs = durationMs.coerceAtLeast(2_000L)
+    val minSpanMs = minOf(2_000L, safeDurationMs)
+    val visibleSpanMs = (safeDurationMs.toFloat() / timelineZoom).toLong().coerceIn(minSpanMs, safeDurationMs)
     val windowStartMs = (zoomWindowCenterMs - visibleSpanMs / 2L)
         .coerceIn(0L, (safeDurationMs - visibleSpanMs).coerceAtLeast(0L))
     val windowEndMs = (windowStartMs + visibleSpanMs).coerceAtMost(safeDurationMs)
@@ -1164,12 +1165,13 @@ private fun ZoomableSubSecondTimeline(
             // Saved intervals clipped to visible window
             for (iv in intervals) {
                 if (iv.endMs < windowStartMs || iv.startMs > windowEndMs) continue
-                val sx = msToX(iv.startMs).coerceIn(0f, w)
-                val ex = msToX(iv.endMs).coerceIn(sx + 4f, w)
+                val maxStart = (w - 4f).coerceAtLeast(0f)
+                val sx = msToX(iv.startMs).coerceIn(0f, maxStart)
+                val ex = msToX(iv.endMs).coerceIn(sx, w).coerceAtLeast((sx + 4f).coerceAtMost(w))
                 drawRoundRect(
                     color = Color(iv.category.colorHex).copy(alpha = if (iv.enabled) 0.9f else 0.3f),
                     topLeft = Offset(sx, trackTopY - 2f),
-                    size = Size(ex - sx, trackHeight + 4f),
+                    size = Size((ex - sx).coerceAtLeast(2f), trackHeight + 4f),
                     cornerRadius = CornerRadius(5f, 5f),
                 )
             }
@@ -1178,12 +1180,13 @@ private fun ZoomableSubSecondTimeline(
             if (draftStartMs != null) {
                 val endVal = draftEndMs?.takeIf { it > draftStartMs } ?: (draftStartMs + minorStepMs)
                 if (endVal >= windowStartMs && draftStartMs <= windowEndMs) {
-                    val sx = msToX(draftStartMs).coerceIn(0f, w)
-                    val ex = msToX(endVal).coerceIn(sx + 5f, w)
+                    val maxStart = (w - 5f).coerceAtLeast(0f)
+                    val sx = msToX(draftStartMs).coerceIn(0f, maxStart)
+                    val ex = msToX(endVal).coerceIn(sx, w).coerceAtLeast((sx + 5f).coerceAtMost(w))
                     drawRoundRect(
                         color = SafeSkipAmber.copy(alpha = 0.55f),
                         topLeft = Offset(sx, trackTopY - 4f),
-                        size = Size(ex - sx, trackHeight + 8f),
+                        size = Size((ex - sx).coerceAtLeast(2f), trackHeight + 8f),
                         cornerRadius = CornerRadius(5f, 5f),
                     )
                     // Start & End vertical pins

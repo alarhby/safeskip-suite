@@ -186,6 +186,9 @@ private fun SafeSkipAppRoot(
 
     val current = activeProfile
     if (current != null) {
+        androidx.activity.compose.BackHandler {
+            activeProfile = null
+        }
         PlayerScreen(
             profile = current,
             serverBaseUrl = serverUrl,
@@ -237,12 +240,17 @@ private fun SafeSkipAppRoot(
                         LibraryScreen(
                             profiles = profiles,
                             playlists = playlists,
+                            castState = castState,
                             serverUrl = serverUrl,
                             isLoading = isLoading,
                             statusMessage = statusMessage,
                             onServerUrlChange = { serverUrl = it },
                             onSyncLibrary = { syncLibrary() },
                             onOpenProfile = { activeProfile = it },
+                            onEditXml = { prof ->
+                                studioProfile = prof
+                                selectedTab = HomeTab.XML_STUDIO
+                            },
                             onPickLocalVideo = { pickLocalVideoLauncher.launch(arrayOf("video/*")) },
                             onPickXmlFile = { pickXmlLauncher.launch(arrayOf("text/xml", "application/xml", "*/*")) },
                             onOpenDirectUrl = { url, title ->

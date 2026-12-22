@@ -16,9 +16,15 @@ import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class CastPlaybackState(
     val isConnected: Boolean = false,
@@ -33,13 +39,14 @@ data class CastPlaybackState(
 
 /**
  * App-wide Google Cast controller built directly on Google Cast's RemoteMediaClient.
- * Lives at the Activity root so browsing, pressing Back, or switching tabs NEVER interrupts
- * active TV casting. Automatically serves local phone videos and proxies protected web streams
- * (Referer/Cookie headers) via LocalCastMediaServer.
+ * Runs local HTTP server & network setup safely on Dispatchers.IO and dispatches
+ * RemoteMediaClient.load() on Dispatchers.Main so both local phone videos and protected
+ * web streams cast reliably without blocking or crashing the UI thread.
  */
 class SafeSkipCastController(private val context: Context) {
 
     private val localServer = LocalCastMediaServer(context.applicationContext)
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _state = MutableStateFlow(CastPlaybackState())
     val state: StateFlow<CastPlaybackState> = _state.asStateFlow()
@@ -64,7 +71,6 @@ class SafeSkipCastController(private val context: Context) {
                 isMuted = runCatching { session.isMute }.getOrDefault(false),
                 statusMessage = null,
             )
-            // If user queued a video before connecting, start casting it immediately!
             pendingCast?.let { (profile, baseUrl, startMs) ->
                 pendingCast = null
                 castProfile(profile, baseUrl, startMs)
@@ -112,10 +118,6 @@ class SafeSkipCastController(private val context: Context) {
     private fun currentRemoteClient(): RemoteMediaClient? =
         castContext?.sessionManager?.currentCastSession?.remoteMediaClient
 
-    /**
-     * Queues a video to cast as soon as a TV session connects (if not already connected),
-     * or starts casting immediately if connected.
-     */
     fun castOrQueueProfile(
         profile: SafeSkipProfile,
         serverBaseUrl: String = "",
@@ -137,75 +139,76 @@ class SafeSkipCastController(private val context: Context) {
         val remote = currentRemoteClient()
         if (remote == null) {
             pendingCast = Triple(profile, serverBaseUrl, startPosMs)
-            _state.value = _state.value.copy(statusMessage = "اختر التلفاز من أيقونة البث لبدء التشغيل")
+            _state.value = _state.value.copy(statusMessage = "اختر التلفاز من نافذة البث لبدء التشغيل")
             return
         }
-
-        val resolved = SourceResolver.resolve(profile.sourceUrl, serverBaseUrl, profile.sourceType)
-        val isLocal = resolved.sourceType == SourceType.LOCAL ||
-            resolved.playableUrl.startsWith("content://") ||
-            resolved.playableUrl.startsWith("file://")
-
-        val streamPair: Pair<String, String>? = when {
-            isLocal -> {
-                localServer.startAndServeLocal(Uri.parse(resolved.playableUrl))
-            }
-            profile.httpHeaders.isNotEmpty() -> {
-                // Protected streaming host (Referer/Cookie/UA) -> proxy through phone Wi-Fi server!
-                localServer.startAndProxyWebStream(
-                    targetUrl = resolved.playableUrl,
-                    headers = profile.httpHeaders,
-                    isHls = resolved.sourceType == SourceType.HLS,
-                )
-            }
-            else -> {
-                val mime = if (resolved.sourceType == SourceType.HLS || resolved.playableUrl.contains(".m3u8", true)) {
-                    "application/x-mpegURL"
-                } else {
-                    "video/mp4"
-                }
-                resolved.playableUrl to mime
-            }
-        }
-
-        if (streamPair == null) {
-            _state.value = _state.value.copy(
-                currentProfile = profile,
-                statusMessage = "تعذّر العثور على شبكة Wi-Fi محلية — تأكد أن الهاتف والتلفاز على نفس الشبكة",
-            )
-            return
-        }
-
-        val (finalUrl, mimeType) = streamPair
-        val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
-            putString(MediaMetadata.KEY_TITLE, profile.title.ifBlank { "SafeSkip Video" })
-        }
-        val mediaInfo = MediaInfo.Builder(finalUrl)
-            .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
-            .setContentType(mimeType)
-            .setMetadata(metadata)
-            .build()
-
-        val loadRequest = MediaLoadRequestData.Builder()
-            .setMediaInfo(mediaInfo)
-            .setAutoplay(true)
-            .setCurrentTime(startPosMs.coerceAtLeast(0L))
-            .build()
 
         _state.value = _state.value.copy(
             currentProfile = profile,
-            positionMs = startPosMs,
-            durationMs = (profile.durationSec * 1000.0).toLong().coerceAtLeast(_state.value.durationMs),
-            statusMessage = null,
+            statusMessage = "جارٍ تجهيز البث للتلفاز...",
         )
 
-        remote.load(loadRequest)
+        controllerScope.launch {
+            val streamPair: Pair<String, String>? = withContext(Dispatchers.IO) {
+                val resolved = SourceResolver.resolve(profile.sourceUrl, serverBaseUrl, profile.sourceType)
+                val isLocal = resolved.sourceType == SourceType.LOCAL ||
+                    resolved.playableUrl.startsWith("content://") ||
+                    resolved.playableUrl.startsWith("file://")
+
+                when {
+                    isLocal -> localServer.startAndServeLocal(Uri.parse(resolved.playableUrl))
+                    profile.httpHeaders.isNotEmpty() -> localServer.startAndProxyWebStream(
+                        targetUrl = resolved.playableUrl,
+                        headers = profile.httpHeaders,
+                        isHls = resolved.sourceType == SourceType.HLS,
+                    )
+                    else -> {
+                        val mime = if (resolved.sourceType == SourceType.HLS || resolved.playableUrl.contains(".m3u8", true)) {
+                            "application/x-mpegURL"
+                        } else {
+                            "video/mp4"
+                        }
+                        resolved.playableUrl to mime
+                    }
+                }
+            }
+
+            if (streamPair == null) {
+                _state.value = _state.value.copy(
+                    currentProfile = profile,
+                    statusMessage = "تعذّر العثور على شبكة Wi-Fi محلية — تأكد أن الهاتف والتلفاز على نفس الشبكة",
+                )
+                return@launch
+            }
+
+            val activeRemote = currentRemoteClient() ?: return@launch
+            val (finalUrl, mimeType) = streamPair
+            val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
+                putString(MediaMetadata.KEY_TITLE, profile.title.ifBlank { "SafeSkip Video" })
+            }
+            val mediaInfo = MediaInfo.Builder(finalUrl)
+                .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+                .setContentType(mimeType)
+                .setMetadata(metadata)
+                .build()
+
+            val loadRequest = MediaLoadRequestData.Builder()
+                .setMediaInfo(mediaInfo)
+                .setAutoplay(true)
+                .setCurrentTime(startPosMs.coerceAtLeast(0L))
+                .build()
+
+            _state.value = _state.value.copy(
+                currentProfile = profile,
+                positionMs = startPosMs,
+                durationMs = (profile.durationSec * 1000.0).toLong().coerceAtLeast(_state.value.durationMs),
+                statusMessage = null,
+            )
+
+            activeRemote.load(loadRequest)
+        }
     }
 
-    /**
-     * Polled periodically by the App Root coroutine to keep live Cast position, play state,
-     * and SafeSkip XML auto-skipping working even while browsing other screens!
-     */
     fun pollPlaybackAndAutoSkip(autoSkipEnabled: Boolean = true) {
         val remote = currentRemoteClient() ?: return
         val isPlaying = remote.isPlaying
@@ -282,6 +285,7 @@ class SafeSkipCastController(private val context: Context) {
     fun release() {
         castContext?.sessionManager?.removeSessionManagerListener(sessionListener, CastSession::class.java)
         localServer.stop()
+        controllerScope.cancel()
     }
 
     companion object {

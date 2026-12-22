@@ -9,13 +9,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
@@ -26,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.safeskip.player.cast.CastPlaybackState
 import app.safeskip.player.model.SafeSkipProfile
 import app.safeskip.player.model.UserPlaylist
 import app.safeskip.player.model.formatTimecodeMs
@@ -35,12 +38,14 @@ import app.safeskip.player.model.formatTimecodeMs
 fun LibraryScreen(
     profiles: List<SafeSkipProfile>,
     playlists: List<UserPlaylist>,
+    castState: CastPlaybackState,
     serverUrl: String,
     isLoading: Boolean,
     statusMessage: String?,
     onServerUrlChange: (String) -> Unit,
     onSyncLibrary: () -> Unit,
     onOpenProfile: (SafeSkipProfile) -> Unit,
+    onEditXml: (SafeSkipProfile) -> Unit,
     onPickLocalVideo: () -> Unit,
     onPickXmlFile: () -> Unit,
     onOpenDirectUrl: (String, String) -> Unit,
@@ -143,7 +148,7 @@ fun LibraryScreen(
                         selected = selectedPlaylistId == pl.id,
                         onClick = { selectedPlaylistId = pl.id },
                         leadingIcon = {
-                            Icon(Icons.Default.PlaylistPlay, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null, modifier = Modifier.size(16.dp))
                         },
                         label = { Text("${pl.name} (${pl.items.size})") },
                     )
@@ -153,6 +158,33 @@ fun LibraryScreen(
                     leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = { Text("قائمة جديدة") },
                 )
+            }
+
+            if (castState.isConnected && castState.currentProfile != null) {
+                Surface(
+                    color = SafeSkipElevated,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenProfile(castState.currentProfile) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Default.CastConnected, contentDescription = null, tint = SafeSkipTeal, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "قيد البث على ${castState.deviceName ?: "التلفاز"}: ${castState.currentProfile.title}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SafeSkipTeal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("تحكم", style = MaterialTheme.typography.labelSmall, color = SafeSkipAmber, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
 
             if (statusMessage != null) {
@@ -216,6 +248,7 @@ fun LibraryScreen(
                             LibraryItemCard(
                                 profile = item,
                                 onClick = { onOpenProfile(item) },
+                                onEditXml = { onEditXml(item) },
                                 onDelete = { onRemoveFromPlaylist(activePlaylist.id, item.id) },
                             )
                         }
@@ -246,7 +279,11 @@ fun LibraryScreen(
                     modifier = Modifier.weight(1f),
                 ) {
                     items(profiles, key = { it.id }) { profile ->
-                        LibraryItemCard(profile = profile, onClick = { onOpenProfile(profile) })
+                        LibraryItemCard(
+                            profile = profile,
+                            onClick = { onOpenProfile(profile) },
+                            onEditXml = { onEditXml(profile) },
+                        )
                     }
                 }
             }
@@ -364,6 +401,7 @@ fun LibraryScreen(
 private fun LibraryItemCard(
     profile: SafeSkipProfile,
     onClick: () -> Unit,
+    onEditXml: () -> Unit,
     onDelete: (() -> Unit)? = null,
 ) {
     val activeIntervals = profile.intervals.count { it.enabled }
@@ -379,7 +417,7 @@ private fun LibraryItemCard(
         Row(
             modifier = Modifier.padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -436,6 +474,9 @@ private fun LibraryItemCard(
                 }
             }
 
+            IconButton(onClick = onEditXml) {
+                Icon(Icons.Default.ContentCut, contentDescription = "تحرير XML", tint = SafeSkipAmber)
+            }
             if (onDelete != null) {
                 IconButton(onClick = onDelete) {
                     Icon(Icons.Default.Delete, contentDescription = "حذف من القائمة", tint = SafeSkipDanger)
