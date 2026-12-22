@@ -29,18 +29,26 @@ import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VolumeDown
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -182,32 +190,67 @@ fun PlayerScreen(
         }
     }
 
-    // Seamless handoff between ExoPlayer and Chromecast when Cast session connects/disconnects
+    var castIsPlaying by remember { mutableStateOf(false) }
+    var castPosMs by remember { mutableLongStateOf(0L) }
+    var castDurationMs by remember { mutableLongStateOf((profile.durationSec * 1000).toLong()) }
+    var castIsMuted by remember { mutableStateOf(false) }
+    var castStatusNote by remember { mutableStateOf<String?>(null) }
+
+    // Seamless handoff between ExoPlayer and Chromecast (including local phone videos via HTTP server!)
     LaunchedEffect(isCastConnected, resolved.playableUrl) {
         val cp = castController.castPlayer ?: return@LaunchedEffect
         val ep = exoPlayer ?: return@LaunchedEffect
         if (isCastConnected) {
-            if (resolved.sourceType == SourceType.LOCAL) {
-                showHud("للبث عبر Chromecast استخدم رابط شبكة أو بث مكتبة الويب")
+            val resumePos = ep.currentPosition.coerceAtLeast(0L)
+            val knownDur = ep.duration.takeIf { it > 0L } ?: (profile.durationSec * 1000).toLong()
+            if (knownDur > 0L) castDurationMs = knownDur
+            ep.pause()
+
+            val castUrl: String? = if (
+                resolved.sourceType == SourceType.LOCAL ||
+                resolved.playableUrl.startsWith("content://") ||
+                resolved.playableUrl.startsWith("file://")
+            ) {
+                castController.serveLocalVideoForCast(Uri.parse(resolved.playableUrl))
+            } else {
+                resolved.playableUrl
+            }
+
+            if (castUrl.isNullOrBlank()) {
+                castStatusNote = "تعذّر العثور على شبكة Wi-Fi محلية لبث الملف — تأكد أن الهاتف والتلفاز على نفس الشبكة."
+                showHud("تأكد من اتصال الهاتف والتلفاز بنفس شبكة Wi-Fi")
                 return@LaunchedEffect
             }
-            val resumePos = ep.currentPosition
-            ep.pause()
+
+            castStatusNote = null
             val castItem = castController.buildCastMediaItem(
-                url = resolved.playableUrl,
+                url = castUrl,
                 title = profile.title,
                 isHls = resolved.sourceType == SourceType.HLS,
             )
             cp.setMediaItem(castItem, resumePos)
             cp.prepare()
             cp.play()
-            showHud("جارٍ البث إلى ${castDeviceName ?: "Chromecast"}")
+            showHud("جارٍ بث الفيديو إلى ${castDeviceName ?: "التلفاز"}")
         } else {
             val resumePos = cp.currentPosition.coerceAtLeast(0L)
+            castController.stopLocalServer()
             if (resumePos > 0L) {
                 ep.seekTo(resumePos)
             }
             ep.playWhenReady = true
+        }
+    }
+
+    // Keep live Cast playback position, duration, and play/pause state updated for remote controls
+    LaunchedEffect(isCastConnected, castController.castPlayer) {
+        val cp = castController.castPlayer ?: return@LaunchedEffect
+        while (isCastConnected) {
+            castIsPlaying = cp.isPlaying
+            castPosMs = cp.currentPosition.coerceAtLeast(0L)
+            val d = cp.duration
+            if (d > 0L) castDurationMs = d
+            delay(250L)
         }
     }
 
@@ -362,8 +405,8 @@ fun PlayerScreen(
                         else Modifier.aspectRatio(16f / 9f),
                     )
                     .background(Color.Black)
-                    .pointerInput(isLocked, activePlayer) {
-                        if (isLocked || activePlayer == null) return@pointerInput
+                    .pointerInput(isLocked, isCastConnected, activePlayer) {
+                        if (isLocked || isCastConnected || activePlayer == null) return@pointerInput
                         detectTapGestures(
                             onDoubleTap = { offset ->
                                 val isRightHalf = offset.x > size.width / 2f
@@ -374,8 +417,8 @@ fun PlayerScreen(
                             },
                         )
                     }
-                    .pointerInput(isLocked) {
-                        if (isLocked) return@pointerInput
+                    .pointerInput(isLocked, isCastConnected) {
+                        if (isLocked || isCastConnected) return@pointerInput
                         detectVerticalDragGestures { change, dragAmount ->
                             val width = size.width.toFloat().coerceAtLeast(1f)
                             val isRightSide = change.position.x > width / 2f
@@ -401,19 +444,179 @@ fun PlayerScreen(
                         }
                     },
             ) {
-                if (resolved.isWebEmbed) {
+                if (isCastConnected) {
+                    // Always-visible Cast Remote Control Panel for controlling the TV directly
+                    val cp = castController.castPlayer
+                    val safeDur = castDurationMs.coerceAtLeast(1L)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF101318))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        // Top status row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Default.CastConnected, contentDescription = null, tint = SafeSkipTeal, modifier = Modifier.size(20.dp))
+                                Column {
+                                    Text(
+                                        text = "يُبث على: ${castDeviceName ?: "التلفاز"}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        text = castStatusNote ?: if (autoSkipEnabled) "التخطي التلقائي نشط على التلفاز" else "التخطي التلقائي متوقف",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (castStatusNote != null) SafeSkipDanger else SafeSkipTeal,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            TextButton(
+                                onClick = {
+                                    castController.disconnectCast()
+                                    showHud("تم قطع البث عن التلفاز")
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = null, tint = SafeSkipDanger, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("إنهاء البث", color = SafeSkipDanger, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+
+                        // Center tactile transport & TV volume controls (always visible!)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    val vol = castController.adjustCastVolume(-0.1)
+                                    if (vol != null) showHud("صوت التلفاز: $vol%")
+                                },
+                            ) {
+                                Icon(Icons.Default.VolumeDown, contentDescription = "خفض صوت التلفاز", tint = SafeSkipTextPrimary)
+                            }
+                            IconButton(
+                                onClick = {
+                                    cp?.seekTo((cp.currentPosition - 10_000L).coerceAtLeast(0L))
+                                    showHud("⏪ -10 ثوانٍ")
+                                },
+                            ) {
+                                Icon(Icons.Default.Replay10, contentDescription = "رجوع 10 ثوانٍ", tint = Color.White, modifier = Modifier.size(28.dp))
+                            }
+                            FilledIconButton(
+                                onClick = {
+                                    cp?.let { player ->
+                                        if (player.isPlaying) player.pause() else player.play()
+                                    }
+                                },
+                                modifier = Modifier.size(50.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = SafeSkipAmber,
+                                    contentColor = Color(0xFF111317),
+                                ),
+                            ) {
+                                Icon(
+                                    imageVector = if (castIsPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = "تشغيل / إيقاف على التلفاز",
+                                    modifier = Modifier.size(28.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    cp?.seekTo((cp.currentPosition + 10_000L).coerceAtMost(safeDur))
+                                    showHud("+10 ثوانٍ ⏩")
+                                },
+                            ) {
+                                Icon(Icons.Default.Forward10, contentDescription = "تقديم 10 ثوانٍ", tint = Color.White, modifier = Modifier.size(28.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    val vol = castController.adjustCastVolume(0.1)
+                                    if (vol != null) showHud("صوت التلفاز: $vol%")
+                                },
+                            ) {
+                                Icon(Icons.Default.VolumeUp, contentDescription = "رفع صوت التلفاز", tint = SafeSkipTextPrimary)
+                            }
+                            IconButton(
+                                onClick = {
+                                    val muted = castController.toggleCastMute()
+                                    if (muted != null) {
+                                        castIsMuted = muted
+                                        showHud(if (muted) "تم كتم التلفاز" else "تم إلغاء كتم التلفاز")
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = if (castIsMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                                    contentDescription = "كتم التلفاز",
+                                    tint = if (castIsMuted) SafeSkipDanger else SafeSkipTeal,
+                                )
+                            }
+                        }
+
+                        // Bottom interactive TV seek slider + live timecodes
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Slider(
+                                value = (castPosMs.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f),
+                                onValueChange = { frac ->
+                                    val target = (frac * safeDur).toLong()
+                                    castPosMs = target
+                                    cp?.seekTo(target)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(26.dp),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = SafeSkipAmber,
+                                    activeTrackColor = SafeSkipAmber,
+                                    inactiveTrackColor = SafeSkipElevated,
+                                ),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = formatTimecodeMs(castPosMs),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SafeSkipAmber,
+                                )
+                                Text(
+                                    text = formatTimecodeMs(castDurationMs),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SafeSkipTextSecondary,
+                                )
+                            }
+                        }
+                    }
+                } else if (resolved.isWebEmbed) {
                     WebEmbedPlayer(url = resolved.playableUrl)
-                } else if (activePlayer != null) {
+                } else if (exoPlayer != null) {
                     AndroidView(
                         factory = { ctx ->
                             PlayerView(ctx).apply {
-                                player = activePlayer
+                                player = exoPlayer
                                 useController = !isLocked
                                 resizeMode = resizeOptions[resizeIndex].mode
                             }
                         },
                         update = { view ->
-                            view.player = activePlayer
+                            view.player = exoPlayer
                             view.useController = !isLocked
                             view.resizeMode = resizeOptions[resizeIndex].mode
                         },
@@ -421,30 +624,6 @@ fun PlayerScreen(
                             .fillMaxSize()
                             .then(if (skipState.isBlurred) Modifier.blur(26.dp) else Modifier),
                     )
-                }
-
-                // Cast banner when casting to TV
-                if (isCastConnected) {
-                    Surface(
-                        color = Color(0xCC0D0F12),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(16.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.Default.CastConnected, contentDescription = null, tint = SafeSkipTeal)
-                            Text(
-                                "يُبث الآن على ${castDeviceName ?: "Chromecast"} (التخطي التلقائي نشط)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White,
-                            )
-                        }
-                    }
                 }
 
                 // Gesture / Action HUD indicator

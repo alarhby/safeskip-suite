@@ -2,6 +2,7 @@ package app.safeskip.player.cast
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.media3.cast.CastPlayer
 import androidx.media3.cast.SessionAvailabilityListener
@@ -16,10 +17,13 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Manages Google Cast (Chromecast / Google TV) session lifecycle via Media3 CastPlayer,
- * safely degrading when Google Play Services is unavailable on a device.
+ * includes an embedded LocalCastMediaServer so local phone videos stream over Wi-Fi HTTP
+ * to the TV, and exposes TV volume/mute/disconnect controls.
  */
 @UnstableApi
-class SafeSkipCastController(context: Context) {
+class SafeSkipCastController(private val context: Context) {
+
+    private val localServer = LocalCastMediaServer(context.applicationContext)
 
     private val _isCastAvailable = MutableStateFlow(false)
     val isCastAvailable: StateFlow<Boolean> = _isCastAvailable.asStateFlow()
@@ -42,6 +46,7 @@ class SafeSkipCastController(context: Context) {
                 override fun onCastSessionUnavailable() {
                     _castDeviceName.value = null
                     _isCastAvailable.value = false
+                    localServer.stop()
                 }
             })
             _isCastAvailable.value = isCastSessionAvailable
@@ -51,11 +56,22 @@ class SafeSkipCastController(context: Context) {
         }
     }
 
-    fun buildCastMediaItem(url: String, title: String, isHls: Boolean): MediaItem {
-        val mime = if (isHls || url.contains(".m3u8", ignoreCase = true)) {
-            MimeTypes.APPLICATION_M3U8
-        } else {
-            MimeTypes.VIDEO_MP4
+    /**
+     * Starts the local HTTP 206 Range server for a local phone video URI and returns
+     * a Wi-Fi HTTP URL reachable by Chromecast / Smart TV.
+     */
+    fun serveLocalVideoForCast(localUri: Uri): String? = localServer.startAndServe(localUri)
+
+    fun stopLocalServer() {
+        localServer.stop()
+    }
+
+    fun buildCastMediaItem(url: String, title: String, isHls: Boolean, explicitMime: String? = null): MediaItem {
+        val mime = explicitMime ?: when {
+            isHls || url.contains(".m3u8", ignoreCase = true) -> MimeTypes.APPLICATION_M3U8
+            url.endsWith(".webm", ignoreCase = true) -> MimeTypes.VIDEO_WEBM
+            url.endsWith(".mkv", ignoreCase = true) -> MimeTypes.VIDEO_MATROSKA
+            else -> MimeTypes.VIDEO_MP4
         }
         return MediaItem.Builder()
             .setUri(url)
@@ -64,16 +80,38 @@ class SafeSkipCastController(context: Context) {
             .build()
     }
 
+    fun adjustCastVolume(delta: Double): Int? {
+        val session = castContext?.sessionManager?.currentCastSession ?: return null
+        return runCatching {
+            val next = (session.volume + delta).coerceIn(0.0, 1.0)
+            session.volume = next
+            (next * 100.0).toInt()
+        }.getOrNull()
+    }
+
+    fun toggleCastMute(): Boolean? {
+        val session = castContext?.sessionManager?.currentCastSession ?: return null
+        return runCatching {
+            val next = !session.isMute
+            session.isMute = next
+            next
+        }.getOrNull()
+    }
+
+    fun disconnectCast() {
+        runCatching {
+            castContext?.sessionManager?.endCurrentSession(true)
+        }
+        localServer.stop()
+    }
+
     fun release() {
+        localServer.stop()
         castPlayer?.setSessionAvailabilityListener(null)
         castPlayer?.release()
     }
 
     companion object {
-        /**
-         * Opens Android system Wireless Display / Miracast / Smart View settings
-         * for non-Chromecast TVs and external receivers.
-         */
         fun openSystemWirelessCastSettings(context: Context) {
             val intent = Intent(Settings.ACTION_CAST_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
