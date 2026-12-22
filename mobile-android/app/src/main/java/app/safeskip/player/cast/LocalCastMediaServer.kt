@@ -1,8 +1,8 @@
 package app.safeskip.player.cast
 
 import android.content.Context
-import android.content.res.AssetFileDescriptor
 import android.net.Uri
+import android.provider.OpenableColumns
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -10,61 +10,103 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.BufferedReader
 import java.io.FileInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 /**
- * Lightweight embedded HTTP 1.1 media server with Byte-Range (206 Partial Content) support.
- * Allows Chromecast / Google TV / Android TV devices on the same Wi-Fi network to stream
- * local videos stored on the user's phone (content:// or file:// URIs) with full seeking.
+ * Embedded HTTP 1.1 Media Server with full Byte-Range (206 Partial Content) support:
+ * 1. Serves local phone videos (content:// or file://) reliably to Chromecast / Smart TVs
+ *    with exact Content-Length resolution (ParcelFileDescriptor channel size / OpenableColumns).
+ * 2. Proxies protected web streams (MP4 / HLS .m3u8) with their captured Referer/Cookie/User-Agent
+ *    headers so Chromecast can play streams from hosts like DoodStream, Mp4upload, megamax, etc.
  */
 class LocalCastMediaServer(private val context: Context) {
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
 
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
 
     @Volatile
-    private var currentUri: Uri? = null
+    private var currentLocalUri: Uri? = null
 
     @Volatile
-    private var currentMimeType: String = "video/mp4"
+    private var currentLocalMime: String = "video/mp4"
 
-    fun startAndServe(uri: Uri): String? {
+    @Volatile
+    private var currentProxyHeaders: Map<String, String> = emptyMap()
+
+    @Volatile
+    private var currentBaseHostPort: String = ""
+
+    private fun ensureStarted(): String? {
         val ip = findLocalWifiIpv4() ?: return null
-        currentUri = uri
-        currentMimeType = resolveMimeType(uri)
-
         if (serverSocket == null || serverSocket?.isClosed == true) {
             val socket = ServerSocket(0)
+            socket.reuseAddress = true
             serverSocket = socket
             val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = serverScope
-
             acceptJob = serverScope.launch {
                 while (isActive && !socket.isClosed) {
                     val client = runCatching { socket.accept() }.getOrNull() ?: break
-                    launch {
-                        handleClient(client)
-                    }
+                    launch { handleClient(client) }
                 }
             }
         }
-
         val port = serverSocket?.localPort ?: return null
+        currentBaseHostPort = "http://$ip:$port"
+        return currentBaseHostPort
+    }
+
+    fun startAndServeLocal(uri: Uri): Pair<String, String>? {
+        val base = ensureStarted() ?: return null
+        currentLocalUri = uri
+        currentLocalMime = resolveMimeType(uri)
         val ext = when {
-            currentMimeType.contains("webm", ignoreCase = true) -> "webm"
-            currentMimeType.contains("matroska", ignoreCase = true) -> "mkv"
-            currentMimeType.contains("quicktime", ignoreCase = true) -> "mov"
+            currentLocalMime.contains("webm", true) -> "webm"
+            currentLocalMime.contains("matroska", true) -> "mkv"
+            currentLocalMime.contains("quicktime", true) -> "mov"
             else -> "mp4"
         }
-        return "http://$ip:$port/safeskip_local_${System.currentTimeMillis()}.$ext"
+        val url = "$base/local/${System.currentTimeMillis()}.$ext"
+        return url to currentLocalMime
+    }
+
+    fun startAndProxyWebStream(
+        targetUrl: String,
+        headers: Map<String, String>,
+        isHls: Boolean,
+    ): Pair<String, String>? {
+        val base = ensureStarted() ?: return null
+        currentProxyHeaders = headers
+        val encoded = URLEncoder.encode(targetUrl, "UTF-8")
+        val mime = if (isHls || targetUrl.contains(".m3u8", true)) {
+            "application/x-mpegURL"
+        } else {
+            "video/mp4"
+        }
+        val path = if (mime == "application/x-mpegURL") "/proxy.m3u8" else "/proxy.mp4"
+        return "$base$path?url=$encoded" to mime
     }
 
     fun stop() {
@@ -74,12 +116,12 @@ class LocalCastMediaServer(private val context: Context) {
         serverSocket = null
         scope = null
         acceptJob = null
-        currentUri = null
+        currentLocalUri = null
     }
 
     private fun handleClient(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 15_000
+            client.soTimeout = 25_000
             val reader = BufferedReader(InputStreamReader(client.getInputStream()))
             val out = client.getOutputStream()
 
@@ -87,6 +129,7 @@ class LocalCastMediaServer(private val context: Context) {
             val parts = requestLine.split(" ")
             if (parts.size < 2) return
             val method = parts[0].uppercase()
+            val rawPath = parts[1]
 
             var rangeHeader: String? = null
             while (true) {
@@ -102,7 +145,8 @@ class LocalCastMediaServer(private val context: Context) {
                     append("HTTP/1.1 204 No Content\r\n")
                     append("Access-Control-Allow-Origin: *\r\n")
                     append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n")
-                    append("Access-Control-Allow-Headers: Range, Content-Type\r\n")
+                    append("Access-Control-Allow-Headers: Range, Content-Type, Origin, Accept\r\n")
+                    append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
                     append("Connection: close\r\n\r\n")
                 }
                 out.write(headers.toByteArray(Charsets.UTF_8))
@@ -110,23 +154,42 @@ class LocalCastMediaServer(private val context: Context) {
                 return
             }
 
-            val uri = currentUri
-            if (uri == null) {
-                writeSimpleResponse(out, "404 Not Found", "No media loaded")
-                return
+            if (rawPath.startsWith("/proxy")) {
+                val query = rawPath.substringAfter("?", "")
+                val encodedUrl = query.split("&")
+                    .firstOrNull { it.startsWith("url=") }
+                    ?.removePrefix("url=")
+                val targetUrl = encodedUrl?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+                if (targetUrl.isNullOrBlank()) {
+                    writeSimpleResponse(out, "400 Bad Request", "Missing url")
+                    return
+                }
+                handleProxyRequest(method, targetUrl, rangeHeader, out)
+            } else {
+                handleLocalFileRequest(method, rangeHeader, out)
             }
+        }
+    }
 
-            val afd = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
-            if (afd == null) {
-                writeSimpleResponse(out, "404 Not Found", "Cannot open local media")
-                return
-            }
+    private fun handleLocalFileRequest(method: String, rangeHeader: String?, out: OutputStream) {
+        val uri = currentLocalUri
+        if (uri == null) {
+            writeSimpleResponse(out, "404 Not Found", "No local media loaded")
+            return
+        }
 
-            afd.use { descriptor ->
-                val fileSize = descriptor.length
-                val mime = currentMimeType
+        val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+        if (pfd == null) {
+            writeSimpleResponse(out, "404 Not Found", "Cannot open local file descriptor")
+            return
+        }
 
-                if (fileSize == AssetFileDescriptor.UNKNOWN_LENGTH || fileSize <= 0L) {
+        pfd.use { descriptor ->
+            FileInputStream(descriptor.fileDescriptor).use { fis ->
+                val fileSize = resolveLocalFileSize(uri, fis, descriptor.statSize)
+                val mime = currentLocalMime
+
+                if (fileSize <= 0L) {
                     val headers = buildString {
                         append("HTTP/1.1 200 OK\r\n")
                         append("Content-Type: $mime\r\n")
@@ -136,9 +199,7 @@ class LocalCastMediaServer(private val context: Context) {
                     out.write(headers.toByteArray(Charsets.UTF_8))
                     out.flush()
                     if (method != "HEAD") {
-                        descriptor.createInputStream().use { input ->
-                            streamBytes(input, out, Long.MAX_VALUE)
-                        }
+                        streamBytes(fis, out, Long.MAX_VALUE)
                     }
                     return
                 }
@@ -157,7 +218,6 @@ class LocalCastMediaServer(private val context: Context) {
                         end = (e ?: (fileSize - 1L)).coerceIn(start, fileSize - 1L)
                         isPartial = true
                     } else if (e != null) {
-                        // Suffix range: bytes=-500
                         start = (fileSize - e).coerceAtLeast(0L)
                         end = fileSize - 1L
                         isPartial = true
@@ -176,27 +236,127 @@ class LocalCastMediaServer(private val context: Context) {
                     append("Content-Length: $contentLength\r\n")
                     append("Accept-Ranges: bytes\r\n")
                     append("Access-Control-Allow-Origin: *\r\n")
+                    append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
                     append("Connection: close\r\n\r\n")
                 }
 
                 out.write(headers.toByteArray(Charsets.UTF_8))
                 out.flush()
-
                 if (method == "HEAD") return
 
-                descriptor.createInputStream().use { fis ->
-                    if (start > 0L) {
-                        skipExactly(fis, start)
-                    }
-                    streamBytes(fis, out, contentLength)
+                if (start > 0L) {
+                    seekStream(fis, start)
+                }
+                streamBytes(fis, out, contentLength)
+            }
+        }
+    }
+
+    private fun handleProxyRequest(
+        method: String,
+        targetUrl: String,
+        rangeHeader: String?,
+        out: OutputStream,
+    ) {
+        val reqBuilder = Request.Builder().url(targetUrl)
+        if (method == "HEAD") reqBuilder.head() else reqBuilder.get()
+
+        currentProxyHeaders.forEach { (k, v) ->
+            if (v.isNotBlank()) reqBuilder.header(k, v)
+        }
+        if (!rangeHeader.isNullOrBlank()) {
+            reqBuilder.header("Range", rangeHeader)
+        }
+
+        val response = runCatching { httpClient.newCall(reqBuilder.build()).execute() }.getOrNull()
+        if (response == null) {
+            writeSimpleResponse(out, "502 Bad Gateway", "Upstream stream unreachable")
+            return
+        }
+
+        response.use { res ->
+            val contentType = res.header("Content-Type") ?: "video/mp4"
+            val isM3u8 = targetUrl.contains(".m3u8", true) ||
+                contentType.contains("mpegurl", true)
+
+            if (isM3u8 && method != "HEAD") {
+                val bodyText = res.body?.string().orEmpty()
+                val rewritten = rewriteM3u8(bodyText, targetUrl)
+                val bytes = rewritten.toByteArray(Charsets.UTF_8)
+                val headers = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: application/x-mpegURL\r\n")
+                    append("Content-Length: ${bytes.size}\r\n")
+                    append("Access-Control-Allow-Origin: *\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(headers.toByteArray(Charsets.UTF_8))
+                out.write(bytes)
+                out.flush()
+                return
+            }
+
+            val statusLine = "HTTP/1.1 ${res.code} ${res.message.ifBlank { "OK" }}"
+            val headers = buildString {
+                append("$statusLine\r\n")
+                append("Content-Type: $contentType\r\n")
+                res.header("Content-Length")?.let { append("Content-Length: $it\r\n") }
+                res.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
+                append("Accept-Ranges: bytes\r\n")
+                append("Access-Control-Allow-Origin: *\r\n")
+                append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(headers.toByteArray(Charsets.UTF_8))
+            out.flush()
+
+            if (method != "HEAD") {
+                res.body?.byteStream()?.use { upstream ->
+                    streamBytes(upstream, out, Long.MAX_VALUE)
                 }
             }
         }
     }
 
-    private fun skipExactly(fis: FileInputStream, offset: Long) {
+    private fun rewriteM3u8(playlist: String, baseUrlStr: String): String {
+        val baseUrl = runCatching { URL(baseUrlStr) }.getOrNull() ?: return playlist
+        val proxyRoot = currentBaseHostPort
+        return playlist.lines().joinToString("\n") { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                // Rewrite URI="..." inside #EXT-X-KEY or #EXT-X-MEDIA tags
+                if (trimmed.contains("URI=\"")) {
+                    Regex("""URI="([^"]+)"""").replace(line) { m ->
+                        val resolved = runCatching { URL(baseUrl, m.groupValues[1]).toString() }.getOrDefault(m.groupValues[1])
+                        val enc = URLEncoder.encode(resolved, "UTF-8")
+                        "URI=\"$proxyRoot/proxy?url=$enc\""
+                    }
+                } else {
+                    line
+                }
+            } else {
+                val resolved = runCatching { URL(baseUrl, trimmed).toString() }.getOrDefault(trimmed)
+                val enc = URLEncoder.encode(resolved, "UTF-8")
+                val suffix = if (resolved.contains(".m3u8", true)) ".m3u8" else ".ts"
+                "$proxyRoot/proxy$suffix?url=$enc"
+            }
+        }
+    }
+
+    private fun resolveLocalFileSize(uri: Uri, fis: FileInputStream, statSize: Long): Long {
+        if (statSize > 0L) return statSize
+        val chanSize = runCatching { fis.channel.size() }.getOrDefault(-1L)
+        if (chanSize > 0L) return chanSize
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getLong(0) else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
+    }
+
+    private fun seekStream(fis: FileInputStream, offset: Long) {
         try {
-            fis.channel.position(fis.channel.position() + offset)
+            fis.channel.position(offset)
         } catch (_: Exception) {
             var remaining = offset
             while (remaining > 0L) {
@@ -207,7 +367,7 @@ class LocalCastMediaServer(private val context: Context) {
         }
     }
 
-    private fun streamBytes(input: java.io.InputStream, out: OutputStream, bytesToCopy: Long) {
+    private fun streamBytes(input: InputStream, out: OutputStream, bytesToCopy: Long) {
         val buffer = ByteArray(64 * 1024)
         var remaining = bytesToCopy
         try {
@@ -220,7 +380,7 @@ class LocalCastMediaServer(private val context: Context) {
             }
             out.flush()
         } catch (_: Exception) {
-            // Client closed connection (normal during seeking)
+            // Normal disconnect during seeking
         }
     }
 
@@ -247,7 +407,6 @@ class LocalCastMediaServer(private val context: Context) {
             lower.endsWith(".webm") -> "video/webm"
             lower.endsWith(".mkv") -> "video/x-matroska"
             lower.endsWith(".mov") -> "video/quicktime"
-            lower.endsWith(".m3u8") -> "application/x-mpegURL"
             else -> "video/mp4"
         }
     }

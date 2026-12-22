@@ -71,6 +71,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.mediarouter.app.MediaRouteButton
+import app.safeskip.player.cast.CastPlaybackState
 import app.safeskip.player.cast.SafeSkipCastController
 import app.safeskip.player.model.SafeSkipProfile
 import app.safeskip.player.model.SkipInterval
@@ -90,6 +91,8 @@ private data class ResizeOption(val mode: Int, val label: String)
 fun PlayerScreen(
     profile: SafeSkipProfile,
     serverBaseUrl: String,
+    castController: SafeSkipCastController,
+    castState: CastPlaybackState,
     isInPipMode: Boolean,
     onEnterPip: () -> Unit,
     onBack: () -> Unit,
@@ -142,24 +145,19 @@ fun PlayerScreen(
     val skipEngine = remember { SkipEngine() }
     val skipState by skipEngine.state.collectAsState()
 
-    // Google Cast / Media3 CastPlayer controller
-    val castController = remember { SafeSkipCastController(context) }
-    val isCastConnected by castController.isCastAvailable.collectAsState()
-    val castDeviceName by castController.castDeviceName.collectAsState()
+    val isCastConnected = castState.isConnected
+    val castDeviceName = castState.deviceName
 
     val exoPlayer = remember(resolved.playableUrl, resolved.isWebEmbed, profile.httpHeaders) {
         if (resolved.isWebEmbed) null
         else app.safeskip.player.player.ExoPlayerFactory.build(context, profile.httpHeaders).apply {
             setMediaItem(MediaItem.fromUri(resolved.playableUrl))
             prepare()
-            playWhenReady = true
+            playWhenReady = !isCastConnected
         }
     }
 
-    // Active player switches cleanly between local ExoPlayer and Google Cast CastPlayer
-    val activePlayer: Player? = remember(isCastConnected, castController.castPlayer, exoPlayer) {
-        if (isCastConnected && castController.castPlayer != null) castController.castPlayer else exoPlayer
-    }
+    val activePlayer: Player? = if (isCastConnected) null else exoPlayer
 
     // Load external SRT / VTT subtitle file into ExoPlayer
     val pickSubtitleLauncher = rememberLauncherForActivityResult(
@@ -190,51 +188,24 @@ fun PlayerScreen(
         }
     }
 
-    var castIsPlaying by remember { mutableStateOf(false) }
-    var castPosMs by remember { mutableLongStateOf(0L) }
-    var castDurationMs by remember { mutableLongStateOf((profile.durationSec * 1000).toLong()) }
-    var castIsMuted by remember { mutableStateOf(false) }
-    var castStatusNote by remember { mutableStateOf<String?>(null) }
-
-    // Seamless handoff between ExoPlayer and Chromecast (including local phone videos via HTTP server!)
-    LaunchedEffect(isCastConnected, resolved.playableUrl) {
-        val cp = castController.castPlayer ?: return@LaunchedEffect
-        val ep = exoPlayer ?: return@LaunchedEffect
+    // Seamless handoff to app-wide RemoteMediaClient (supports local phone videos & protected web streams!)
+    LaunchedEffect(isCastConnected, profile.sourceUrl) {
+        val ep = exoPlayer
         if (isCastConnected) {
-            val resumePos = ep.currentPosition.coerceAtLeast(0L)
-            val knownDur = ep.duration.takeIf { it > 0L } ?: (profile.durationSec * 1000).toLong()
-            if (knownDur > 0L) castDurationMs = knownDur
-            ep.pause()
-
-            val castUrl: String? = if (
-                resolved.sourceType == SourceType.LOCAL ||
-                resolved.playableUrl.startsWith("content://") ||
-                resolved.playableUrl.startsWith("file://")
-            ) {
-                castController.serveLocalVideoForCast(Uri.parse(resolved.playableUrl))
-            } else {
-                resolved.playableUrl
+            val resumePos = ep?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            ep?.pause()
+            if (castState.currentProfile?.sourceUrl != profile.sourceUrl) {
+                castController.castProfile(
+                    profile = profile.copy(
+                        durationSec = ep?.duration?.takeIf { it > 0L }?.div(1000.0) ?: profile.durationSec,
+                    ),
+                    serverBaseUrl = serverBaseUrl,
+                    startPosMs = resumePos,
+                )
+                showHud("جارٍ بث الفيديو إلى ${castDeviceName ?: "التلفاز"}")
             }
-
-            if (castUrl.isNullOrBlank()) {
-                castStatusNote = "تعذّر العثور على شبكة Wi-Fi محلية لبث الملف — تأكد أن الهاتف والتلفاز على نفس الشبكة."
-                showHud("تأكد من اتصال الهاتف والتلفاز بنفس شبكة Wi-Fi")
-                return@LaunchedEffect
-            }
-
-            castStatusNote = null
-            val castItem = castController.buildCastMediaItem(
-                url = castUrl,
-                title = profile.title,
-                isHls = resolved.sourceType == SourceType.HLS,
-            )
-            cp.setMediaItem(castItem, resumePos)
-            cp.prepare()
-            cp.play()
-            showHud("جارٍ بث الفيديو إلى ${castDeviceName ?: "التلفاز"}")
-        } else {
-            val resumePos = cp.currentPosition.coerceAtLeast(0L)
-            castController.stopLocalServer()
+        } else if (ep != null) {
+            val resumePos = castState.positionMs
             if (resumePos > 0L) {
                 ep.seekTo(resumePos)
             }
@@ -242,23 +213,11 @@ fun PlayerScreen(
         }
     }
 
-    // Keep live Cast playback position, duration, and play/pause state updated for remote controls
-    LaunchedEffect(isCastConnected, castController.castPlayer) {
-        val cp = castController.castPlayer ?: return@LaunchedEffect
-        while (isCastConnected) {
-            castIsPlaying = cp.isPlaying
-            castPosMs = cp.currentPosition.coerceAtLeast(0L)
-            val d = cp.duration
-            if (d > 0L) castDurationMs = d
-            delay(250L)
-        }
-    }
-
     DisposableEffect(exoPlayer) {
         skipEngine.reset()
         onDispose {
             exoPlayer?.release()
-            castController.release()
+            // Never release castController here — casting continues uninterrupted!
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
@@ -446,8 +405,7 @@ fun PlayerScreen(
             ) {
                 if (isCastConnected) {
                     // Always-visible Cast Remote Control Panel for controlling the TV directly
-                    val cp = castController.castPlayer
-                    val safeDur = castDurationMs.coerceAtLeast(1L)
+                    val safeDur = castState.durationMs.coerceAtLeast(1L)
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -476,16 +434,16 @@ fun PlayerScreen(
                                         maxLines = 1,
                                     )
                                     Text(
-                                        text = castStatusNote ?: if (autoSkipEnabled) "التخطي التلقائي نشط على التلفاز" else "التخطي التلقائي متوقف",
+                                        text = castState.statusMessage ?: if (autoSkipEnabled) "التخطي التلقائي نشط على التلفاز" else "التخطي التلقائي متوقف",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (castStatusNote != null) SafeSkipDanger else SafeSkipTeal,
+                                        color = if (castState.statusMessage != null) SafeSkipDanger else SafeSkipTeal,
                                         maxLines = 1,
                                     )
                                 }
                             }
                             TextButton(
                                 onClick = {
-                                    castController.disconnectCast()
+                                    castController.disconnect()
                                     showHud("تم قطع البث عن التلفاز")
                                 },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
@@ -504,7 +462,7 @@ fun PlayerScreen(
                         ) {
                             IconButton(
                                 onClick = {
-                                    val vol = castController.adjustCastVolume(-0.1)
+                                    val vol = castController.adjustVolume(-0.1)
                                     if (vol != null) showHud("صوت التلفاز: $vol%")
                                 },
                             ) {
@@ -512,18 +470,14 @@ fun PlayerScreen(
                             }
                             IconButton(
                                 onClick = {
-                                    cp?.seekTo((cp.currentPosition - 10_000L).coerceAtLeast(0L))
+                                    castController.seekBy(-10_000L)
                                     showHud("⏪ -10 ثوانٍ")
                                 },
                             ) {
                                 Icon(Icons.Default.Replay10, contentDescription = "رجوع 10 ثوانٍ", tint = Color.White, modifier = Modifier.size(28.dp))
                             }
                             FilledIconButton(
-                                onClick = {
-                                    cp?.let { player ->
-                                        if (player.isPlaying) player.pause() else player.play()
-                                    }
-                                },
+                                onClick = { castController.togglePlayPause() },
                                 modifier = Modifier.size(50.dp),
                                 colors = IconButtonDefaults.filledIconButtonColors(
                                     containerColor = SafeSkipAmber,
@@ -531,14 +485,14 @@ fun PlayerScreen(
                                 ),
                             ) {
                                 Icon(
-                                    imageVector = if (castIsPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    imageVector = if (castState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                     contentDescription = "تشغيل / إيقاف على التلفاز",
                                     modifier = Modifier.size(28.dp),
                                 )
                             }
                             IconButton(
                                 onClick = {
-                                    cp?.seekTo((cp.currentPosition + 10_000L).coerceAtMost(safeDur))
+                                    castController.seekBy(10_000L)
                                     showHud("+10 ثوانٍ ⏩")
                                 },
                             ) {
@@ -546,7 +500,7 @@ fun PlayerScreen(
                             }
                             IconButton(
                                 onClick = {
-                                    val vol = castController.adjustCastVolume(0.1)
+                                    val vol = castController.adjustVolume(0.1)
                                     if (vol != null) showHud("صوت التلفاز: $vol%")
                                 },
                             ) {
@@ -554,17 +508,16 @@ fun PlayerScreen(
                             }
                             IconButton(
                                 onClick = {
-                                    val muted = castController.toggleCastMute()
+                                    val muted = castController.toggleMute()
                                     if (muted != null) {
-                                        castIsMuted = muted
                                         showHud(if (muted) "تم كتم التلفاز" else "تم إلغاء كتم التلفاز")
                                     }
                                 },
                             ) {
                                 Icon(
-                                    imageVector = if (castIsMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                                    imageVector = if (castState.isMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
                                     contentDescription = "كتم التلفاز",
-                                    tint = if (castIsMuted) SafeSkipDanger else SafeSkipTeal,
+                                    tint = if (castState.isMuted) SafeSkipDanger else SafeSkipTeal,
                                 )
                             }
                         }
@@ -572,11 +525,9 @@ fun PlayerScreen(
                         // Bottom interactive TV seek slider + live timecodes
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Slider(
-                                value = (castPosMs.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f),
+                                value = (castState.positionMs.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f),
                                 onValueChange = { frac ->
-                                    val target = (frac * safeDur).toLong()
-                                    castPosMs = target
-                                    cp?.seekTo(target)
+                                    castController.seekTo((frac * safeDur).toLong())
                                 },
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -592,12 +543,12 @@ fun PlayerScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = formatTimecodeMs(castPosMs),
+                                    text = formatTimecodeMs(castState.positionMs),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = SafeSkipAmber,
                                 )
                                 Text(
-                                    text = formatTimecodeMs(castDurationMs),
+                                    text = formatTimecodeMs(castState.durationMs),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = SafeSkipTextSecondary,
                                 )

@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import app.safeskip.player.cast.SafeSkipCastController
 import app.safeskip.player.data.LibraryRepository
 import app.safeskip.player.data.PlaylistRepository
 import app.safeskip.player.model.SafeSkipProfile
@@ -38,6 +39,7 @@ import app.safeskip.player.ui.SafeSkipTheme
 import app.safeskip.player.ui.WebBrowserScreen
 import app.safeskip.player.ui.XmlEditorScreen
 import app.safeskip.player.xml.SafeSkipXmlParser
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
@@ -92,6 +94,22 @@ private fun SafeSkipAppRoot(
     val repository = remember { LibraryRepository() }
     val playlistRepo = remember { PlaylistRepository(context.applicationContext) }
 
+    // App-wide persistent Google Cast controller — NEVER affected by browser navigation or back!
+    val castController = remember { SafeSkipCastController(context.applicationContext) }
+    val castState by castController.state.collectAsState()
+
+    DisposableEffect(Unit) {
+        onDispose { castController.release() }
+    }
+
+    // Background polling loop for live TV timecode, play state, and SafeSkip XML auto-skipping
+    LaunchedEffect(castState.isConnected) {
+        while (castState.isConnected) {
+            castController.pollPlaybackAndAutoSkip(autoSkipEnabled = true)
+            delay(350L)
+        }
+    }
+
     var selectedTab by remember { mutableStateOf(HomeTab.LIBRARY) }
     var serverUrl by remember { mutableStateOf("http://10.0.2.2:4100") }
     var profiles by remember { mutableStateOf(repository.demoProfiles()) }
@@ -127,6 +145,12 @@ private fun SafeSkipAppRoot(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             activeProfile = SafeSkipProfile(
                 id = "local_${System.currentTimeMillis()}",
                 title = uri.lastPathSegment?.substringAfterLast('/') ?: "فيديو محلي",
@@ -165,6 +189,8 @@ private fun SafeSkipAppRoot(
         PlayerScreen(
             profile = current,
             serverBaseUrl = serverUrl,
+            castController = castController,
+            castState = castState,
             isInPipMode = isInPipMode,
             onEnterPip = onEnterPip,
             onBack = { activeProfile = null },
@@ -242,6 +268,8 @@ private fun SafeSkipAppRoot(
                     HomeTab.BROWSER -> {
                         WebBrowserScreen(
                             playlists = playlists,
+                            castController = castController,
+                            castState = castState,
                             onPlayExtracted = { extracted ->
                                 activeProfile = extracted
                             },
