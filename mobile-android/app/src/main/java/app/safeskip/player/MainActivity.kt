@@ -1,11 +1,15 @@
 package app.safeskip.player
 
+import android.app.PictureInPictureParams
+import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.util.Rational
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -19,26 +23,55 @@ import app.safeskip.player.ui.SafeSkipTheme
 import app.safeskip.player.xml.SafeSkipXmlParser
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+/**
+ * Extends AppCompatActivity (FragmentActivity) to support Google Cast MediaRouteButton
+ * dialogs and native Android Picture-in-Picture mode.
+ */
+class MainActivity : AppCompatActivity() {
+
+    private var inPipModeState = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 SafeSkipTheme {
-                    SafeSkipAppRoot()
+                    SafeSkipAppRoot(
+                        isInPipMode = inPipModeState.value,
+                        onEnterPip = { enterSafeSkipPip() },
+                    )
                 }
             }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPipModeState.value = isInPictureInPictureMode
+    }
+
+    private fun enterSafeSkipPip() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            runCatching { enterPictureInPictureMode(params) }
         }
     }
 }
 
 @Composable
-private fun SafeSkipAppRoot() {
+private fun SafeSkipAppRoot(
+    isInPipMode: Boolean,
+    onEnterPip: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val repository = remember { LibraryRepository() }
 
-    // Default Android emulator loopback to SafeSkip Web Library API
     var serverUrl by remember { mutableStateOf("http://10.0.2.2:4100") }
     var profiles by remember { mutableStateOf(repository.demoProfiles()) }
     var activeProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
@@ -122,6 +155,8 @@ private fun SafeSkipAppRoot() {
         PlayerScreen(
             profile = current,
             serverBaseUrl = serverUrl,
+            isInPipMode = isInPipMode,
+            onEnterPip = onEnterPip,
             onBack = { activeProfile = null },
             onLoadXmlForCurrentVideo = {
                 pickXmlLauncher.launch(arrayOf("text/xml", "application/xml", "*/*"))
