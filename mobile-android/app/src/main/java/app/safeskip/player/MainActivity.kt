@@ -10,7 +10,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
@@ -19,7 +30,10 @@ import app.safeskip.player.model.SafeSkipProfile
 import app.safeskip.player.model.SourceType
 import app.safeskip.player.ui.LibraryScreen
 import app.safeskip.player.ui.PlayerScreen
+import app.safeskip.player.ui.SafeSkipBg
+import app.safeskip.player.ui.SafeSkipSurface
 import app.safeskip.player.ui.SafeSkipTheme
+import app.safeskip.player.ui.XmlEditorScreen
 import app.safeskip.player.xml.SafeSkipXmlParser
 import kotlinx.coroutines.launch
 
@@ -63,6 +77,11 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
+private enum class HomeTab {
+    LIBRARY,
+    XML_STUDIO,
+}
+
 @Composable
 private fun SafeSkipAppRoot(
     isInPipMode: Boolean,
@@ -72,9 +91,11 @@ private fun SafeSkipAppRoot(
     val scope = rememberCoroutineScope()
     val repository = remember { LibraryRepository() }
 
+    var selectedTab by remember { mutableStateOf(HomeTab.LIBRARY) }
     var serverUrl by remember { mutableStateOf("http://10.0.2.2:4100") }
     var profiles by remember { mutableStateOf(repository.demoProfiles()) }
     var activeProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
+    var studioProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
     var isLoading by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
@@ -89,6 +110,14 @@ private fun SafeSkipAppRoot(
             }.onFailure {
                 statusMessage = "تم تحميل المكتبة المحلية الافتراضية (خادم الويب غير متصل)."
             }
+        }
+    }
+
+    fun upsertLocalProfile(updated: SafeSkipProfile) {
+        profiles = if (profiles.any { it.id == updated.id }) {
+            profiles.map { if (it.id == updated.id) updated else it }
+        } else {
+            listOf(updated) + profiles
         }
     }
 
@@ -130,28 +159,7 @@ private fun SafeSkipAppRoot(
     }
 
     val current = activeProfile
-    if (current == null) {
-        LibraryScreen(
-            profiles = profiles,
-            serverUrl = serverUrl,
-            isLoading = isLoading,
-            statusMessage = statusMessage,
-            onServerUrlChange = { serverUrl = it },
-            onSyncLibrary = { syncLibrary() },
-            onOpenProfile = { activeProfile = it },
-            onPickLocalVideo = { pickLocalVideoLauncher.launch(arrayOf("video/*")) },
-            onPickXmlFile = { pickXmlLauncher.launch(arrayOf("text/xml", "application/xml", "*/*")) },
-            onOpenDirectUrl = { url, title ->
-                activeProfile = SafeSkipProfile(
-                    id = "url_${System.currentTimeMillis()}",
-                    title = title.ifBlank { "بث مباشر" },
-                    sourceType = SourceType.MP4,
-                    sourceUrl = url,
-                    intervals = emptyList(),
-                )
-            },
-        )
-    } else {
+    if (current != null) {
         PlayerScreen(
             profile = current,
             serverBaseUrl = serverUrl,
@@ -169,5 +177,66 @@ private fun SafeSkipAppRoot(
                 )
             },
         )
+    } else {
+        Scaffold(
+            containerColor = SafeSkipBg,
+            bottomBar = {
+                NavigationBar(containerColor = SafeSkipSurface) {
+                    NavigationBarItem(
+                        selected = selectedTab == HomeTab.LIBRARY,
+                        onClick = { selectedTab = HomeTab.LIBRARY },
+                        icon = { Icon(Icons.Default.VideoLibrary, contentDescription = null) },
+                        label = { Text("المكتبة والمشغّل") },
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == HomeTab.XML_STUDIO,
+                        onClick = { selectedTab = HomeTab.XML_STUDIO },
+                        icon = { Icon(Icons.Default.ContentCut, contentDescription = null) },
+                        label = { Text("استوديو XML") },
+                    )
+                }
+            },
+        ) { innerPadding ->
+            Box(modifier = Modifier.padding(innerPadding)) {
+                when (selectedTab) {
+                    HomeTab.LIBRARY -> {
+                        LibraryScreen(
+                            profiles = profiles,
+                            serverUrl = serverUrl,
+                            isLoading = isLoading,
+                            statusMessage = statusMessage,
+                            onServerUrlChange = { serverUrl = it },
+                            onSyncLibrary = { syncLibrary() },
+                            onOpenProfile = { activeProfile = it },
+                            onPickLocalVideo = { pickLocalVideoLauncher.launch(arrayOf("video/*")) },
+                            onPickXmlFile = { pickXmlLauncher.launch(arrayOf("text/xml", "application/xml", "*/*")) },
+                            onOpenDirectUrl = { url, title ->
+                                activeProfile = SafeSkipProfile(
+                                    id = "url_${System.currentTimeMillis()}",
+                                    title = title.ifBlank { "بث مباشر" },
+                                    sourceType = SourceType.MP4,
+                                    sourceUrl = url,
+                                    intervals = emptyList(),
+                                )
+                            },
+                        )
+                    }
+                    HomeTab.XML_STUDIO -> {
+                        XmlEditorScreen(
+                            initialProfile = studioProfile,
+                            serverBaseUrl = serverUrl,
+                            onTestInPlayer = { edited ->
+                                studioProfile = edited
+                                activeProfile = edited
+                            },
+                            onSaveToLocalLibrary = { edited ->
+                                studioProfile = edited
+                                upsertLocalProfile(edited)
+                            },
+                        )
+                    }
+                }
+            }
+        }
     }
 }
