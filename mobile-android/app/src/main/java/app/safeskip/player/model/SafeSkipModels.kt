@@ -71,6 +71,15 @@ data class SafeSkipProfile(
     val description: String = "",
     val settings: SkipSettings = SkipSettings(),
     val intervals: List<SkipInterval> = emptyList(),
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val sourcePageUrl: String = "",
+)
+
+data class UserPlaylist(
+    val id: String,
+    val name: String,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val items: List<SafeSkipProfile> = emptyList(),
 )
 
 fun formatTimecodeMs(ms: Long): String {

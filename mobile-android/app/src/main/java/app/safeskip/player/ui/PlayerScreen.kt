@@ -147,9 +147,9 @@ fun PlayerScreen(
     val isCastConnected by castController.isCastAvailable.collectAsState()
     val castDeviceName by castController.castDeviceName.collectAsState()
 
-    val exoPlayer = remember(resolved.playableUrl, resolved.isWebEmbed) {
+    val exoPlayer = remember(resolved.playableUrl, resolved.isWebEmbed, profile.httpHeaders) {
         if (resolved.isWebEmbed) null
-        else ExoPlayer.Builder(context).build().apply {
+        else app.safeskip.player.player.ExoPlayerFactory.build(context, profile.httpHeaders).apply {
             setMediaItem(MediaItem.fromUri(resolved.playableUrl))
             prepare()
             playWhenReady = true

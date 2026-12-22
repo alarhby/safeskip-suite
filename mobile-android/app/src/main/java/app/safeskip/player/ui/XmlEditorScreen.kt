@@ -141,10 +141,10 @@ fun XmlEditorScreen(
         else SourceResolver.resolve(profile.sourceUrl, serverBaseUrl, profile.sourceType)
     }
 
-    val exoPlayer = remember(resolved?.playableUrl) {
+    val exoPlayer = remember(resolved?.playableUrl, profile.httpHeaders) {
         val url = resolved?.playableUrl
         if (url.isNullOrBlank() || resolved.isWebEmbed) null
-        else ExoPlayer.Builder(context).build().apply {
+        else app.safeskip.player.player.ExoPlayerFactory.build(context, profile.httpHeaders).apply {
             setMediaItem(MediaItem.fromUri(url))
             prepare()
             playWhenReady = false

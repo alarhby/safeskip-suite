@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -26,6 +27,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import app.safeskip.player.data.LibraryRepository
+import app.safeskip.player.data.PlaylistRepository
 import app.safeskip.player.model.SafeSkipProfile
 import app.safeskip.player.model.SourceType
 import app.safeskip.player.ui.LibraryScreen
@@ -33,14 +35,11 @@ import app.safeskip.player.ui.PlayerScreen
 import app.safeskip.player.ui.SafeSkipBg
 import app.safeskip.player.ui.SafeSkipSurface
 import app.safeskip.player.ui.SafeSkipTheme
+import app.safeskip.player.ui.WebBrowserScreen
 import app.safeskip.player.ui.XmlEditorScreen
 import app.safeskip.player.xml.SafeSkipXmlParser
 import kotlinx.coroutines.launch
 
-/**
- * Extends AppCompatActivity (FragmentActivity) to support Google Cast MediaRouteButton
- * dialogs and native Android Picture-in-Picture mode.
- */
 class MainActivity : AppCompatActivity() {
 
     private var inPipModeState = mutableStateOf(false)
@@ -79,6 +78,7 @@ class MainActivity : AppCompatActivity() {
 
 private enum class HomeTab {
     LIBRARY,
+    BROWSER,
     XML_STUDIO,
 }
 
@@ -90,10 +90,12 @@ private fun SafeSkipAppRoot(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val repository = remember { LibraryRepository() }
+    val playlistRepo = remember { PlaylistRepository(context.applicationContext) }
 
     var selectedTab by remember { mutableStateOf(HomeTab.LIBRARY) }
     var serverUrl by remember { mutableStateOf("http://10.0.2.2:4100") }
     var profiles by remember { mutableStateOf(repository.demoProfiles()) }
+    var playlists by remember { mutableStateOf(playlistRepo.loadPlaylists()) }
     var activeProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
     var studioProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
     var isLoading by remember { mutableStateOf(false) }
@@ -186,7 +188,13 @@ private fun SafeSkipAppRoot(
                         selected = selectedTab == HomeTab.LIBRARY,
                         onClick = { selectedTab = HomeTab.LIBRARY },
                         icon = { Icon(Icons.Default.VideoLibrary, contentDescription = null) },
-                        label = { Text("المكتبة والمشغّل") },
+                        label = { Text("المكتبة والقوائم") },
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == HomeTab.BROWSER,
+                        onClick = { selectedTab = HomeTab.BROWSER },
+                        icon = { Icon(Icons.Default.Public, contentDescription = null) },
+                        label = { Text("متصفح الويب") },
                     )
                     NavigationBarItem(
                         selected = selectedTab == HomeTab.XML_STUDIO,
@@ -202,6 +210,7 @@ private fun SafeSkipAppRoot(
                     HomeTab.LIBRARY -> {
                         LibraryScreen(
                             profiles = profiles,
+                            playlists = playlists,
                             serverUrl = serverUrl,
                             isLoading = isLoading,
                             statusMessage = statusMessage,
@@ -218,6 +227,33 @@ private fun SafeSkipAppRoot(
                                     sourceUrl = url,
                                     intervals = emptyList(),
                                 )
+                            },
+                            onCreatePlaylist = { name ->
+                                playlists = playlistRepo.createPlaylist(playlists, name)
+                            },
+                            onDeletePlaylist = { plId ->
+                                playlists = playlistRepo.deletePlaylist(playlists, plId)
+                            },
+                            onRemoveFromPlaylist = { plId, itemId ->
+                                playlists = playlistRepo.removeItemFromPlaylist(playlists, plId, itemId)
+                            },
+                        )
+                    }
+                    HomeTab.BROWSER -> {
+                        WebBrowserScreen(
+                            playlists = playlists,
+                            onPlayExtracted = { extracted ->
+                                activeProfile = extracted
+                            },
+                            onOpenInXmlStudio = { extracted ->
+                                studioProfile = extracted
+                                selectedTab = HomeTab.XML_STUDIO
+                            },
+                            onAddToPlaylist = { plId, item ->
+                                playlists = playlistRepo.addItemToPlaylist(playlists, plId, item)
+                            },
+                            onCreatePlaylist = { name ->
+                                playlists = playlistRepo.createPlaylist(playlists, name)
                             },
                         )
                     }

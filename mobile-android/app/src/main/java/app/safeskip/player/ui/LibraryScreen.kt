@@ -2,15 +2,20 @@ package app.safeskip.player.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
@@ -22,13 +27,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.safeskip.player.model.SafeSkipProfile
-import app.safeskip.player.model.SourceType
+import app.safeskip.player.model.UserPlaylist
 import app.safeskip.player.model.formatTimecodeMs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     profiles: List<SafeSkipProfile>,
+    playlists: List<UserPlaylist>,
     serverUrl: String,
     isLoading: Boolean,
     statusMessage: String?,
@@ -38,9 +44,17 @@ fun LibraryScreen(
     onPickLocalVideo: () -> Unit,
     onPickXmlFile: () -> Unit,
     onOpenDirectUrl: (String, String) -> Unit,
+    onCreatePlaylist: (String) -> Unit,
+    onDeletePlaylist: (String) -> Unit,
+    onRemoveFromPlaylist: (playlistId: String, itemId: String) -> Unit,
 ) {
     var showUrlDialog by remember { mutableStateOf(false) }
     var showServerDialog by remember { mutableStateOf(false) }
+    var showNewPlaylistDialog by remember { mutableStateOf(false) }
+
+    // null = show Web/Demo library; non-null = show selected UserPlaylist
+    var selectedPlaylistId by remember { mutableStateOf<String?>(null) }
+    val activePlaylist = playlists.firstOrNull { it.id == selectedPlaylistId }
 
     Scaffold(
         topBar = {
@@ -49,7 +63,7 @@ fun LibraryScreen(
                     Column {
                         Text("SafeSkip Mobile", fontWeight = FontWeight.Bold)
                         Text(
-                            "مشغل الفيديو الذكي — تخطي تلقائي عبر XML",
+                            "المكتبة وقوائم التشغيل — تخطي تلقائي عبر XML",
                             style = MaterialTheme.typography.labelSmall,
                             color = SafeSkipTextSecondary,
                         )
@@ -69,8 +83,8 @@ fun LibraryScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // Quick Source Actions
             Row(
@@ -81,9 +95,10 @@ fun LibraryScreen(
                     onClick = onPickLocalVideo,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
                 ) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("ملف محلي", maxLines = 1)
                 }
 
@@ -91,9 +106,10 @@ fun LibraryScreen(
                     onClick = { showUrlDialog = true },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
                 ) {
-                    Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("رابط بث", maxLines = 1)
                 }
 
@@ -101,11 +117,42 @@ fun LibraryScreen(
                     onClick = onPickXmlFile,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
                 ) {
-                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("ملف XML", maxLines = 1)
                 }
+            }
+
+            // User Playlists Horizontal Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = selectedPlaylistId == null,
+                    onClick = { selectedPlaylistId = null },
+                    label = { Text("المكتبة العامة (${profiles.size})") },
+                )
+                playlists.forEach { pl ->
+                    FilterChip(
+                        selected = selectedPlaylistId == pl.id,
+                        onClick = { selectedPlaylistId = pl.id },
+                        leadingIcon = {
+                            Icon(Icons.Default.PlaylistPlay, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("${pl.name} (${pl.items.size})") },
+                    )
+                }
+                AssistChip(
+                    onClick = { showNewPlaylistDialog = true },
+                    leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("قائمة جديدة") },
+                )
             }
 
             if (statusMessage != null) {
@@ -123,34 +170,117 @@ fun LibraryScreen(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "مكتبة الفيديو (${profiles.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                if (isLoading) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            if (activePlaylist != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "قائمة «${activePlaylist.name}» (${activePlaylist.items.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (playlists.size > 1) {
+                        TextButton(
+                            onClick = {
+                                val idToDelete = activePlaylist.id
+                                selectedPlaylistId = null
+                                onDeletePlaylist(idToDelete)
+                            },
+                        ) {
+                            Text("حذف القائمة", color = SafeSkipDanger)
+                        }
+                    }
+                }
+
+                if (activePlaylist.items.isEmpty()) {
+                    Surface(
+                        color = SafeSkipSurface,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "هذه القائمة فارغة حالياً. افتح تبويب «متصفح الويب» بالأسفل لاستخراج الفيديوهات من أي موقع وحفظها هنا لتشغيلها مباشرة لاحقاً.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SafeSkipTextSecondary,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
                 } else {
-                    TextButton(onClick = onSyncLibrary) {
-                        Text("تحديث المكتبة")
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        items(activePlaylist.items, key = { it.id }) { item ->
+                            LibraryItemCard(
+                                profile = item,
+                                onClick = { onOpenProfile(item) },
+                                onDelete = { onRemoveFromPlaylist(activePlaylist.id, item.id) },
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "مكتبة الفيديو (${profiles.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (isLoading) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        TextButton(onClick = onSyncLibrary) {
+                            Text("تحديث المكتبة")
+                        }
+                    }
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    items(profiles, key = { it.id }) { profile ->
+                        LibraryItemCard(profile = profile, onClick = { onOpenProfile(profile) })
                     }
                 }
             }
-
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                items(profiles, key = { it.id }) { profile ->
-                    LibraryItemCard(profile = profile, onClick = { onOpenProfile(profile) })
-                }
-            }
         }
+    }
+
+    if (showNewPlaylistDialog) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showNewPlaylistDialog = false },
+            title = { Text("إنشاء قائمة تشغيل جديدة") },
+            text = {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("اسم القائمة (مثال: أنمي، مسلسلاتي)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (name.isNotBlank()) {
+                            onCreatePlaylist(name.trim())
+                            showNewPlaylistDialog = false
+                        }
+                    },
+                ) { Text("إنشاء") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewPlaylistDialog = false }) { Text("إلغاء") }
+            },
+        )
     }
 
     if (showUrlDialog) {
@@ -234,6 +364,7 @@ fun LibraryScreen(
 private fun LibraryItemCard(
     profile: SafeSkipProfile,
     onClick: () -> Unit,
+    onDelete: (() -> Unit)? = null,
 ) {
     val activeIntervals = profile.intervals.count { it.enabled }
 
@@ -246,18 +377,18 @@ private fun LibraryItemCard(
             .clickable(onClick = onClick),
     ) {
         Row(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(54.dp)
+                    .size(50.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(SafeSkipElevated),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = SafeSkipAmber, modifier = Modifier.size(30.dp))
+                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = SafeSkipAmber, modifier = Modifier.size(28.dp))
             }
 
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -273,7 +404,7 @@ private fun LibraryItemCard(
                         text = profile.description,
                         style = MaterialTheme.typography.bodySmall,
                         color = SafeSkipTextSecondary,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -297,11 +428,17 @@ private fun LibraryItemCard(
                         Icon(Icons.Default.Shield, contentDescription = null, tint = SafeSkipTeal, modifier = Modifier.size(13.dp))
                         Spacer(Modifier.width(3.dp))
                         Text(
-                            text = "$activeIntervals فترة تخطي",
+                            text = "$activeIntervals فترة",
                             style = MaterialTheme.typography.labelSmall,
                             color = SafeSkipTeal,
                         )
                     }
+                }
+            }
+
+            if (onDelete != null) {
+                IconButton(onClick = onDelete) {
+                    Icon(Icons.Default.Delete, contentDescription = "حذف من القائمة", tint = SafeSkipDanger)
                 }
             }
         }
