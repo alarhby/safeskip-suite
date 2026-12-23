@@ -1,12 +1,18 @@
 package app.safeskip.player.ui
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.ContextThemeWrapper
+import android.view.MotionEvent
+import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -15,14 +21,18 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -30,26 +40,46 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -60,6 +90,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.mediarouter.app.MediaRouteButton
 import app.safeskip.player.cast.CastPlaybackState
 import app.safeskip.player.cast.SafeSkipCastController
+import app.safeskip.player.data.BrowserStorageRepository
 import app.safeskip.player.model.SafeSkipProfile
 import app.safeskip.player.model.SourceType
 import app.safeskip.player.model.UserPlaylist
@@ -74,6 +105,12 @@ import java.io.ByteArrayInputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+
+private const val MOBILE_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+private const val DESKTOP_USER_AGENT =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 data class DetectedWebVideo(
     val url: String,
@@ -86,6 +123,26 @@ data class DetectedWebVideo(
     val fileSizeBytes: Long? = null,
     val detectedAtMs: Long = System.currentTimeMillis(),
 )
+
+private class BrowserTabModel(
+    val id: String,
+    initialUrl: String,
+    val isIncognito: Boolean = false,
+) {
+    var url by mutableStateOf(initialUrl)
+    var title by mutableStateOf(if (isIncognito) "تبويب خاص" else "تبويب جديد")
+    var progress by mutableIntStateOf(0)
+    var canGoBack by mutableStateOf(false)
+    var canGoForward by mutableStateOf(false)
+    var webView: WebView? = null
+    val detectedVideos: SnapshotStateList<DetectedWebVideo> = mutableStateListOf()
+    val probedUrls: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun clearDetected() {
+        detectedVideos.clear()
+        probedUrls.clear()
+    }
+}
 
 private fun formatFileSize(bytes: Long?): String {
     if (bytes == null || bytes <= 0L) return ""
@@ -176,10 +233,6 @@ private object MediaSnifferRules {
         return null
     }
 
-    /**
-     * Heuristic for extension-less video streams (e.g. DoodStream, Mp4upload, StreamWish,
-     * Google Drive, custom PHP/CDN video endpoints) that send Range headers or video Accept headers.
-     */
     fun shouldProbeAsPotentialVideo(url: String, headers: Map<String, String>): Boolean {
         val lower = url.lowercase()
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
@@ -224,7 +277,6 @@ private object MediaSnifferRules {
                     else -> null
                 }
 
-                // Extract total file size from Content-Range ("bytes 0-1023/254800123") or Content-Length
                 val contentRange = res.header("Content-Range")
                 val totalFromRange = contentRange?.substringAfter("/", "")?.toLongOrNull()
                 val totalSize = totalFromRange ?: res.header("Content-Length")?.toLongOrNull()?.takeIf { it > 4096L }
@@ -302,6 +354,78 @@ private class JsSnifferBridge(
     }
 }
 
+/**
+ * Custom WebView supporting smooth horizontal swipe-left / swipe-right navigation
+ * (Go Back / Go Forward) without interfering with vertical scrolling or page carousels.
+ */
+@SuppressLint("ViewConstructor")
+private class SwipeNavWebView(
+    context: Context,
+    private val onSwipeState: (direction: Int, progress: Float) -> Unit, // -1 = back, +1 = forward, 0 = none
+    private val onTriggerBack: () -> Unit,
+    private val onTriggerForward: () -> Unit,
+) : WebView(context) {
+
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var startX = 0f
+    private var startY = 0f
+    private var trackingSwipe = false
+    private var swipeDir = 0 // -1 = back, +1 = forward
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                startX = ev.x
+                startY = ev.y
+                trackingSwipe = false
+                swipeDir = 0
+                onSwipeState(0, 0f)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.x - startX
+                val dy = ev.y - startY
+                if (!trackingSwipe && abs(dx) > touchSlop * 2.2f && abs(dx) > abs(dy) * 1.9f) {
+                    // Only intercept if the WebView cannot horizontally scroll in that direction
+                    val canWebScroll = canScrollHorizontally(if (dx > 0) -1 else 1)
+                    if (!canWebScroll) {
+                        // In RTL Arabic feel: swipe right -> Back, swipe left -> Forward
+                        if (dx > 0 && canGoBack()) {
+                            trackingSwipe = true
+                            swipeDir = -1
+                        } else if (dx < 0 && canGoForward()) {
+                            trackingSwipe = true
+                            swipeDir = 1
+                        }
+                    }
+                }
+                if (trackingSwipe) {
+                    val threshold = (width * 0.28f).coerceIn(130f, 260f)
+                    val progress = (abs(dx) / threshold).coerceIn(0f, 1f)
+                    onSwipeState(swipeDir, progress)
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (trackingSwipe) {
+                    val dx = ev.x - startX
+                    val threshold = (width * 0.28f).coerceIn(130f, 260f)
+                    val completed = ev.actionMasked == MotionEvent.ACTION_UP && abs(dx) >= threshold
+                    val dir = swipeDir
+                    trackingSwipe = false
+                    swipeDir = 0
+                    onSwipeState(0, 0f)
+                    if (completed) {
+                        if (dir == -1) onTriggerBack()
+                        else if (dir == 1) onTriggerForward()
+                    }
+                    return true
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -318,43 +442,52 @@ fun WebBrowserScreen(
     val focusManager = LocalFocusManager.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val probeScope = remember { CoroutineScope(Dispatchers.IO) }
-    val probedUrls = remember { ConcurrentHashMap.newKeySet<String>() }
-    val browserPrefs = remember { context.getSharedPreferences("safeskip_browser_prefs", Context.MODE_PRIVATE) }
-    val initialUrl = remember {
-        browserPrefs.getString("last_url", null)?.takeIf { it.startsWith("http") } ?: "https://animee4up.com"
-    }
+    val browserRepo = remember { BrowserStorageRepository(context.applicationContext) }
 
-    var addressInput by remember { mutableStateOf(initialUrl) }
-    var currentPageUrl by remember { mutableStateOf(initialUrl) }
-    var currentPageTitle by remember { mutableStateOf("") }
-    var loadProgress by remember { mutableIntStateOf(0) }
+    var bookmarks by remember { mutableStateOf(browserRepo.loadBookmarks()) }
+    var history by remember { mutableStateOf(browserRepo.loadHistory()) }
     var adBlockerEnabled by remember { mutableStateOf(true) }
+    var desktopMode by remember { mutableStateOf(false) }
     var blockedPopupsCount by remember { mutableIntStateOf(0) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var castButtonRef by remember { mutableStateOf<MediaRouteButton?>(null) }
 
-    val detectedVideos = remember { mutableStateListOf<DetectedWebVideo>() }
+    // Multi-Tab state
+    val tabs = remember {
+        mutableStateListOf(
+            BrowserTabModel(
+                id = "tab_initial",
+                initialUrl = browserRepo.getLastUrl(),
+            )
+        )
+    }
+    var activeTabId by remember { mutableStateOf("tab_initial") }
+    val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+
+    var addressInput by remember(activeTab.id) { mutableStateOf(activeTab.url) }
+    LaunchedEffect(activeTab.url) {
+        addressInput = activeTab.url
+    }
+
+    // Horizontal swipe navigation HUD indicator
+    var swipeDir by remember { mutableIntStateOf(0) } // -1 back, +1 forward
+    var swipeProgress by remember { mutableFloatStateOf(0f) }
+
+    // Sheets & Menus
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showTabsSheet by remember { mutableStateOf(false) }
+    var showBookmarksSheet by remember { mutableStateOf(false) }
+    var bookmarksTabIndex by remember { mutableIntStateOf(0) } // 0 = Bookmarks, 1 = History
+    var showFindInPage by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
     var showDetectedSheet by remember { mutableStateOf(false) }
     var pendingSaveProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
-    fun persistLastUrl(url: String) {
-        if (url.startsWith("http://") || url.startsWith("https://")) {
-            browserPrefs.edit().putString("last_url", url).apply()
-        }
+    val isCurrentBookmarked = remember(bookmarks, activeTab.url) {
+        bookmarks.any { it.url.equals(activeTab.url, ignoreCase = true) }
     }
 
-    fun clearDetectedForNewPage() {
-        detectedVideos.clear()
-        probedUrls.clear()
-    }
-
-    BackHandler(enabled = webViewRef?.canGoBack() == true) {
-        clearDetectedForNewPage()
-        webViewRef?.goBack()
-    }
-
-    fun buildHeaders(rawUrl: String, requestHeaders: Map<String, String>): Map<String, String> {
+    fun buildHeaders(tab: BrowserTabModel, rawUrl: String, requestHeaders: Map<String, String>): Map<String, String> {
         val cookie = runCatching { CookieManager.getInstance().getCookie(rawUrl) }.getOrNull()
         return buildMap {
             requestHeaders.forEach { (k, v) ->
@@ -366,8 +499,8 @@ fun WebBrowserScreen(
                     put(k, v)
                 }
             }
-            if (!containsKey("Referer") && currentPageUrl.startsWith("http")) {
-                put("Referer", currentPageUrl)
+            if (!containsKey("Referer") && tab.url.startsWith("http")) {
+                put("Referer", tab.url)
             }
             if (!cookie.isNullOrBlank()) {
                 put("Cookie", cookie)
@@ -376,6 +509,7 @@ fun WebBrowserScreen(
     }
 
     fun addOrUpdateDetected(
+        tab: BrowserTabModel,
         rawUrl: String,
         type: SourceType,
         headers: Map<String, String>,
@@ -384,23 +518,23 @@ fun WebBrowserScreen(
         sizeBytes: Long?,
     ) {
         mainHandler.post {
-            val existingIdx = detectedVideos.indexOfFirst { it.url == rawUrl }
+            val existingIdx = tab.detectedVideos.indexOfFirst { it.url == rawUrl }
             val host = runCatching { Uri.parse(rawUrl).host.orEmpty() }.getOrDefault("")
             if (existingIdx >= 0) {
-                val cur = detectedVideos[existingIdx]
-                detectedVideos[existingIdx] = cur.copy(
+                val cur = tab.detectedVideos[existingIdx]
+                tab.detectedVideos[existingIdx] = cur.copy(
                     qualityLabel = quality.ifBlank { cur.qualityLabel },
                     fileSizeBytes = sizeBytes ?: cur.fileSizeBytes,
                 )
             } else {
-                detectedVideos.add(
+                tab.detectedVideos.add(
                     0,
                     DetectedWebVideo(
                         url = rawUrl,
                         sourceType = type,
                         host = host,
-                        pageTitle = fallbackTitle.ifBlank { currentPageTitle }.ifBlank { host },
-                        pageUrl = currentPageUrl,
+                        pageTitle = fallbackTitle.ifBlank { tab.title }.ifBlank { host },
+                        pageUrl = tab.url,
                         headers = headers,
                         qualityLabel = quality,
                         fileSizeBytes = sizeBytes,
@@ -411,6 +545,7 @@ fun WebBrowserScreen(
     }
 
     fun inspectCandidateUrl(
+        tab: BrowserTabModel,
         rawUrl: String,
         requestHeaders: Map<String, String>,
         fallbackTitle: String = "",
@@ -418,12 +553,12 @@ fun WebBrowserScreen(
         val directType = MediaSnifferRules.detectVideoTypeByUrl(rawUrl)
         val shouldProbe = directType != null || MediaSnifferRules.shouldProbeAsPotentialVideo(rawUrl, requestHeaders)
         if (!shouldProbe) return
-        if (!probedUrls.add(rawUrl)) return
+        if (!tab.probedUrls.add(rawUrl)) return
 
-        val headers = buildHeaders(rawUrl, requestHeaders)
+        val headers = buildHeaders(tab, rawUrl, requestHeaders)
         if (directType != null) {
-            // Immediately show in floating badge, then enrich quality & file size in background!
             addOrUpdateDetected(
+                tab = tab,
                 rawUrl = rawUrl,
                 type = directType,
                 headers = headers,
@@ -437,6 +572,7 @@ fun WebBrowserScreen(
             val probe = MediaSnifferRules.probeMetadata(rawUrl, headers, directType)
             val confirmed = probe.confirmedType ?: return@launch
             addOrUpdateDetected(
+                tab = tab,
                 rawUrl = rawUrl,
                 type = confirmed,
                 headers = headers,
@@ -447,7 +583,154 @@ fun WebBrowserScreen(
         }
     }
 
-    fun navigateTo(raw: String) {
+    fun ensureWebView(tab: BrowserTabModel, ctx: Context): WebView {
+        tab.webView?.let { return it }
+        val wv = SwipeNavWebView(
+            context = ctx,
+            onSwipeState = { dir, prog ->
+                swipeDir = dir
+                swipeProgress = prog
+            },
+            onTriggerBack = {
+                if (tab.webView?.canGoBack() == true) {
+                    tab.clearDetected()
+                    tab.webView?.goBack()
+                }
+            },
+            onTriggerForward = {
+                if (tab.webView?.canGoForward() == true) {
+                    tab.clearDetected()
+                    tab.webView?.goForward()
+                }
+            },
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.allowContentAccess = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.setSupportMultipleWindows(true)
+            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.userAgentString = if (desktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
+
+            CookieManager.getInstance().setAcceptCookie(!tab.isIncognito)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, !tab.isIncognito)
+
+            addJavascriptInterface(
+                JsSnifferBridge { url, title ->
+                    inspectCandidateUrl(
+                        tab = tab,
+                        rawUrl = url,
+                        requestHeaders = mapOf("User-Agent" to settings.userAgentString),
+                        fallbackTitle = title,
+                    )
+                },
+                "SafeSkipSniffer",
+            )
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    tab.progress = newProgress
+                }
+
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    if (!title.isNullOrBlank()) tab.title = title
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message?,
+                ): Boolean {
+                    if (adBlockerEnabled) {
+                        blockedPopupsCount++
+                        return false
+                    }
+                    return super.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
+                }
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    if (!url.isNullOrBlank()) {
+                        mainHandler.post {
+                            tab.clearDetected()
+                            tab.url = url
+                            tab.canGoBack = view?.canGoBack() == true
+                            tab.canGoForward = view?.canGoForward() == true
+                            if (!tab.isIncognito) {
+                                browserRepo.saveLastUrl(url)
+                            }
+                        }
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    mainHandler.post {
+                        tab.canGoBack = view?.canGoBack() == true
+                        tab.canGoForward = view?.canGoForward() == true
+                        if (!tab.isIncognito && !url.isNullOrBlank()) {
+                            history = browserRepo.recordHistory(history, url, tab.title)
+                        }
+                    }
+                    view?.evaluateJavascript(MediaSnifferRules.JS_SNIFFER_SCRIPT, null)
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val target = request?.url?.toString() ?: return false
+                    if (!target.startsWith("http://") && !target.startsWith("https://")) return true
+                    if (adBlockerEnabled && MediaSnifferRules.isBlockedAdHost(target)) {
+                        blockedPopupsCount++
+                        return true
+                    }
+                    return false
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): WebResourceResponse? {
+                    val reqUrl = request?.url?.toString() ?: return null
+                    if (adBlockerEnabled && MediaSnifferRules.isBlockedAdHost(reqUrl)) {
+                        mainHandler.post { blockedPopupsCount++ }
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    inspectCandidateUrl(
+                        tab = tab,
+                        rawUrl = reqUrl,
+                        requestHeaders = request.requestHeaders ?: emptyMap(),
+                    )
+                    return super.shouldInterceptRequest(view, request)
+                }
+            }
+
+            loadUrl(tab.url)
+        }
+        tab.webView = wv
+        return wv
+    }
+
+    // Cleanly destroy all tab WebViews when BrowserScreen leaves composition
+    DisposableEffect(Unit) {
+        onDispose {
+            tabs.forEach { t ->
+                runCatching { t.webView?.destroy() }
+                t.webView = null
+            }
+        }
+    }
+
+    fun navigateActiveTab(raw: String) {
         val clean = raw.trim()
         if (clean.isEmpty()) return
         val target = when {
@@ -455,10 +738,38 @@ fun WebBrowserScreen(
             clean.contains(".") && !clean.contains(" ") -> "https://$clean"
             else -> "https://www.google.com/search?q=${Uri.encode(clean)}"
         }
-        clearDetectedForNewPage()
+        activeTab.clearDetected()
+        activeTab.url = target
         addressInput = target
-        webViewRef?.loadUrl(target)
+        activeTab.webView?.loadUrl(target)
+        if (!activeTab.isIncognito) browserRepo.saveLastUrl(target)
         focusManager.clearFocus()
+    }
+
+    fun openNewTab(url: String = "https://www.google.com", incognito: Boolean = false) {
+        val newTab = BrowserTabModel(
+            id = "tab_${System.currentTimeMillis()}",
+            initialUrl = url,
+            isIncognito = incognito,
+        )
+        tabs.add(newTab)
+        activeTabId = newTab.id
+        showTabsSheet = false
+    }
+
+    fun closeTab(tabId: String) {
+        val idx = tabs.indexOfFirst { it.id == tabId }
+        if (idx < 0) return
+        val removed = tabs.removeAt(idx)
+        runCatching { removed.webView?.destroy() }
+        removed.webView = null
+        if (tabs.isEmpty()) {
+            val fresh = BrowserTabModel(id = "tab_${System.currentTimeMillis()}", initialUrl = "https://www.google.com")
+            tabs.add(fresh)
+            activeTabId = fresh.id
+        } else if (activeTabId == tabId) {
+            activeTabId = tabs[idx.coerceAtMost(tabs.lastIndex)].id
+        }
     }
 
     fun toProfile(vid: DetectedWebVideo, customTitle: String = vid.pageTitle): SafeSkipProfile {
@@ -478,6 +789,11 @@ fun WebBrowserScreen(
         )
     }
 
+    BackHandler(enabled = activeTab.webView?.canGoBack() == true) {
+        activeTab.clearDetected()
+        activeTab.webView?.goBack()
+    }
+
     Scaffold(
         containerColor = SafeSkipBg,
         topBar = {
@@ -485,65 +801,126 @@ fun WebBrowserScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(SafeSkipSurface)
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
+                // Sleek Modern Pill Omnibar Row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    IconButton(
-                        onClick = {
-                            webViewRef?.let {
-                                if (it.canGoBack()) {
-                                    clearDetectedForNewPage()
-                                    it.goBack()
-                                }
-                            }
-                        },
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع", modifier = Modifier.size(18.dp))
-                    }
-                    IconButton(
-                        onClick = {
-                            webViewRef?.let {
-                                if (it.canGoForward()) {
-                                    clearDetectedForNewPage()
-                                    it.goForward()
-                                }
-                            }
-                        },
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "تقدم", modifier = Modifier.size(18.dp))
-                    }
-
-                    OutlinedTextField(
-                        value = addressInput,
-                        onValueChange = { addressInput = it },
-                        singleLine = true,
-                        placeholder = { Text("أدخل رابط موقع البث...", fontSize = 12.sp) },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(onGo = { navigateTo(addressInput) }),
+                    // Pill Address Bar
+                    Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp),
-                        textStyle = LocalTextStyle.current.copy(fontSize = 12.sp),
-                        shape = RoundedCornerShape(10.dp),
-                    )
-
-                    IconButton(
-                        onClick = {
-                            clearDetectedForNewPage()
-                            webViewRef?.reload()
-                        },
-                        modifier = Modifier.size(34.dp),
+                            .height(42.dp)
+                            .clip(RoundedCornerShape(21.dp))
+                            .background(if (activeTab.isIncognito) Color(0xFF231F2D) else SafeSkipBg)
+                            .border(
+                                1.dp,
+                                if (activeTab.isIncognito) SafeSkipAmber.copy(alpha = 0.5f) else Color(0x22FFFFFF),
+                                RoundedCornerShape(21.dp),
+                            )
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "تحديث", modifier = Modifier.size(18.dp))
+                        Icon(
+                            imageVector = when {
+                                activeTab.isIncognito -> Icons.Default.VisibilityOff
+                                activeTab.url.startsWith("https://") -> Icons.Default.Lock
+                                else -> Icons.Default.Public
+                            },
+                            contentDescription = null,
+                            tint = when {
+                                activeTab.isIncognito -> SafeSkipAmber
+                                activeTab.url.startsWith("https://") -> SafeSkipTeal
+                                else -> SafeSkipTextSecondary
+                            },
+                            modifier = Modifier.size(15.dp),
+                        )
+
+                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (addressInput.isEmpty()) {
+                                Text("ابحث أو أدخل رابط موقع...", fontSize = 12.sp, color = SafeSkipTextSecondary)
+                            }
+                            BasicTextField(
+                                value = addressInput,
+                                onValueChange = { addressInput = it },
+                                singleLine = true,
+                                textStyle = TextStyle(
+                                    color = SafeSkipTextPrimary,
+                                    fontSize = 13.sp,
+                                ),
+                                cursorBrush = SolidColor(SafeSkipAmber),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(onGo = { navigateActiveTab(addressInput) }),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        if (addressInput.isNotEmpty() && addressInput != activeTab.url) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "مسح",
+                                tint = SafeSkipTextSecondary,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable { addressInput = "" },
+                            )
+                        } else {
+                            // 1-Tap Star Bookmark Toggle
+                            Icon(
+                                imageVector = if (isCurrentBookmarked) Icons.Default.Star else Icons.Default.StarBorder,
+                                contentDescription = "إضافة للمفضلة",
+                                tint = if (isCurrentBookmarked) SafeSkipAmber else SafeSkipTextSecondary,
+                                modifier = Modifier
+                                    .size(19.dp)
+                                    .clickable {
+                                        val (updated, added) = browserRepo.toggleBookmark(bookmarks, activeTab.title, activeTab.url)
+                                        bookmarks = updated
+                                        statusMessage = if (added) "تمت الإضافة إلى المفضلة ★" else "تمت الإزالة من المفضلة"
+                                    },
+                            )
+                            // Reload / Stop
+                            Icon(
+                                imageVector = if (activeTab.progress in 1..99) Icons.Default.Close else Icons.Default.Refresh,
+                                contentDescription = "تحديث",
+                                tint = SafeSkipTextPrimary,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clickable {
+                                        if (activeTab.progress in 1..99) {
+                                            activeTab.webView?.stopLoading()
+                                        } else {
+                                            activeTab.clearDetected()
+                                            activeTab.webView?.reload()
+                                        }
+                                    },
+                            )
+                        }
                     }
 
-                    // Google Cast button right inside Browser TopBar!
+                    // Multi-Tab Counter Badge Button [ 1 ]
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(1.8.dp, SafeSkipTextPrimary, RoundedCornerShape(8.dp))
+                            .clickable { showTabsSheet = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "${tabs.size}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = SafeSkipTextPrimary,
+                        )
+                    }
+
+                    // Google Cast button
                     if (castController.castContext != null) {
                         AndroidView(
                             factory = { ctx ->
@@ -556,32 +933,209 @@ fun WebBrowserScreen(
                                     castButtonRef = this
                                 }
                             },
-                            modifier = Modifier.size(36.dp),
+                            modifier = Modifier.size(34.dp),
                         )
                     }
 
-                    IconButton(
-                        onClick = {
-                            adBlockerEnabled = !adBlockerEnabled
-                            statusMessage = if (adBlockerEnabled) "مانع النوافذ المنبثقة مفعّل" else "مانع النوافذ المنبثقة متوقف"
-                        },
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.Shield,
-                            contentDescription = "مانع الإعلانات",
-                            tint = if (adBlockerEnabled) SafeSkipTeal else SafeSkipTextSecondary,
-                            modifier = Modifier.size(18.dp),
-                        )
+                    // Overflow Pro Menu (Bookmarks, History, Desktop Mode, Find in Page, AdBlock, Share)
+                    Box {
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "المزيد", modifier = Modifier.size(20.dp))
+                        }
+
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                            containerColor = SafeSkipElevated,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("تبويب جديد") },
+                                leadingIcon = { Icon(Icons.Default.Add, null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    openNewTab()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("تبويب خاص (متخفي)") },
+                                leadingIcon = { Icon(Icons.Default.VisibilityOff, null, tint = SafeSkipAmber) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    openNewTab(incognito = true)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("المفضلة والسجل") },
+                                leadingIcon = { Icon(Icons.Default.Bookmark, null, tint = SafeSkipAmber) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    bookmarksTabIndex = 0
+                                    showBookmarksSheet = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("البحث في الصفحة") },
+                                leadingIcon = { Icon(Icons.Default.Search, null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showFindInPage = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (desktopMode) "وضع سطح المكتب ✓" else "وضع سطح المكتب") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.DesktopWindows,
+                                        null,
+                                        tint = if (desktopMode) SafeSkipTeal else SafeSkipTextPrimary,
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    desktopMode = !desktopMode
+                                    activeTab.webView?.settings?.userAgentString =
+                                        if (desktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
+                                    activeTab.clearDetected()
+                                    activeTab.webView?.reload()
+                                    statusMessage = if (desktopMode) "تم تفعيل وضع سطح المكتب" else "تم الرجوع لوضع الجوال"
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (adBlockerEnabled) "مانع الإعلانات ✓ ($blockedPopupsCount)" else "مانع الإعلانات (متوقف)") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Shield,
+                                        null,
+                                        tint = if (adBlockerEnabled) SafeSkipTeal else SafeSkipTextSecondary,
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    adBlockerEnabled = !adBlockerEnabled
+                                    statusMessage = if (adBlockerEnabled) "مانع الإعلانات مفعّل" else "مانع الإعلانات متوقف"
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("مشاركة رابط الصفحة") },
+                                leadingIcon = { Icon(Icons.Default.Share, null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    val share = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, activeTab.title)
+                                        putExtra(Intent.EXTRA_TEXT, activeTab.url)
+                                    }
+                                    context.startActivity(Intent.createChooser(share, "مشاركة الرابط"))
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("نسخ الرابط") },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("URL", activeTab.url))
+                                    statusMessage = "تم نسخ الرابط"
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("مسح الكاش والكوكيز") },
+                                leadingIcon = { Icon(Icons.Default.DeleteSweep, null, tint = SafeSkipDanger) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    activeTab.webView?.clearCache(true)
+                                    CookieManager.getInstance().removeAllCookies(null)
+                                    statusMessage = "تم مسح الكاش والكوكيز"
+                                },
+                            )
+                        }
                     }
                 }
 
-                if (loadProgress in 1..99) {
-                    LinearProgressIndicator(
-                        progress = { loadProgress / 100f },
+                // Quick Bookmarks Strip (1-tap access to favorite sites)
+                if (bookmarks.isNotEmpty()) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 4.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        bookmarks.take(10).forEach { bm ->
+                            Surface(
+                                color = SafeSkipElevated,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.clickable { navigateActiveTab(bm.url) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Default.Star, null, tint = SafeSkipAmber, modifier = Modifier.size(12.dp))
+                                    Text(
+                                        text = bm.title,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = SafeSkipTextPrimary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Optional Find-in-Page Bar
+                if (showFindInPage) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SafeSkipBg)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(Icons.Default.Search, null, tint = SafeSkipTextSecondary, modifier = Modifier.size(16.dp))
+                        BasicTextField(
+                            value = findQuery,
+                            onValueChange = {
+                                findQuery = it
+                                activeTab.webView?.findAllAsync(it)
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(color = SafeSkipTextPrimary, fontSize = 13.sp),
+                            cursorBrush = SolidColor(SafeSkipAmber),
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = { activeTab.webView?.findNext(false) }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.KeyboardArrowUp, "السابق", modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(onClick = { activeTab.webView?.findNext(true) }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.KeyboardArrowDown, "التالي", modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                activeTab.webView?.clearMatches()
+                                findQuery = ""
+                                showFindInPage = false
+                            },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(Icons.Default.Close, "إغلاق", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+
+                if (activeTab.progress in 1..99) {
+                    LinearProgressIndicator(
+                        progress = { activeTab.progress / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
                             .height(2.dp),
                         color = SafeSkipAmber,
                     )
@@ -589,7 +1143,7 @@ fun WebBrowserScreen(
             }
         },
         floatingActionButton = {
-            if (detectedVideos.isNotEmpty()) {
+            if (activeTab.detectedVideos.isNotEmpty()) {
                 ExtendedFloatingActionButton(
                     onClick = { showDetectedSheet = true },
                     containerColor = SafeSkipAmber,
@@ -597,7 +1151,7 @@ fun WebBrowserScreen(
                     icon = { Icon(Icons.Default.VideoFile, contentDescription = null) },
                     text = {
                         Text(
-                            text = "تم التقاط ${detectedVideos.size} فيديو",
+                            text = "تم التقاط ${activeTab.detectedVideos.size} فيديو",
                             fontWeight = FontWeight.Bold,
                         )
                     },
@@ -610,142 +1164,91 @@ fun WebBrowserScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // Helper hint & status bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(SafeSkipElevated)
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = statusMessage ?: "اضغط السيرفر ثم زر التشغيل لالتقاط الفيديو (يُفرّغ الزر تلقائياً عند تغيير الصفحة)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (statusMessage != null) SafeSkipTeal else SafeSkipTextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (blockedPopupsCount > 0) {
+            if (statusMessage != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SafeSkipElevated)
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        text = "حظر $blockedPopupsCount",
+                        text = statusMessage!!,
                         style = MaterialTheme.typography.labelSmall,
-                        color = SafeSkipAmber,
+                        color = SafeSkipTeal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "إخفاء",
+                        tint = SafeSkipTextSecondary,
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clickable { statusMessage = null },
                     )
                 }
             }
 
-            // Embedded Android WebView
-            AndroidView(
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        webViewRef = this
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.mediaPlaybackRequiresUserGesture = false
-                        settings.allowContentAccess = true
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                        settings.setSupportMultipleWindows(true)
-                        settings.javaScriptCanOpenWindowsAutomatically = false
-                        settings.userAgentString =
-                            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-
-                        CookieManager.getInstance().setAcceptCookie(true)
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-
-                        addJavascriptInterface(
-                            JsSnifferBridge { url, title ->
-                                inspectCandidateUrl(
-                                    rawUrl = url,
-                                    requestHeaders = mapOf("User-Agent" to settings.userAgentString),
-                                    fallbackTitle = title,
-                                )
-                            },
-                            "SafeSkipSniffer",
-                        )
-
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                loadProgress = newProgress
-                            }
-
-                            override fun onReceivedTitle(view: WebView?, title: String?) {
-                                if (!title.isNullOrBlank()) currentPageTitle = title
-                            }
-
-                            override fun onCreateWindow(
-                                view: WebView?,
-                                isDialog: Boolean,
-                                isUserGesture: Boolean,
-                                resultMsg: android.os.Message?,
-                            ): Boolean {
-                                if (adBlockerEnabled) {
-                                    blockedPopupsCount++
-                                    return false
-                                }
-                                return super.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
-                            }
-                        }
-
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                if (!url.isNullOrBlank()) {
-                                    // Clear floating detected list whenever page changes or reloads!
-                                    mainHandler.post { clearDetectedForNewPage() }
-                                    currentPageUrl = url
-                                    addressInput = url
-                                    persistLastUrl(url)
-                                }
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                view?.evaluateJavascript(MediaSnifferRules.JS_SNIFFER_SCRIPT, null)
-                            }
-
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                            ): Boolean {
-                                val target = request?.url?.toString() ?: return false
-                                if (!target.startsWith("http://") && !target.startsWith("https://")) {
-                                    return true
-                                }
-                                if (adBlockerEnabled && MediaSnifferRules.isBlockedAdHost(target)) {
-                                    blockedPopupsCount++
-                                    return true
-                                }
-                                return false
-                            }
-
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                            ): WebResourceResponse? {
-                                val reqUrl = request?.url?.toString() ?: return null
-                                if (adBlockerEnabled && MediaSnifferRules.isBlockedAdHost(reqUrl)) {
-                                    mainHandler.post { blockedPopupsCount++ }
-                                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                                }
-                                inspectCandidateUrl(
-                                    rawUrl = reqUrl,
-                                    requestHeaders = request.requestHeaders ?: emptyMap(),
-                                )
-                                return super.shouldInterceptRequest(view, request)
-                            }
-                        }
-
-                        loadUrl(currentPageUrl)
-                    }
-                },
+            // Multi-Tab WebView Host Container + Swipe Back/Forward Visual Indicator
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-            )
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        FrameLayout(ctx).apply {
+                            val wv = ensureWebView(activeTab, ctx)
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            addView(wv)
+                        }
+                    },
+                    update = { container ->
+                        val wv = ensureWebView(activeTab, container.context)
+                        if (container.childCount != 1 || container.getChildAt(0) !== wv) {
+                            container.removeAllViews()
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            container.addView(wv)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-            // Persistent Bottom Cast Mini-Control Bar (NEVER affected by browser navigation/back!)
+                // Floating Swipe Navigation Indicator Pill
+                if (swipeDir != 0 && swipeProgress > 0.1f) {
+                    Surface(
+                        color = if (swipeProgress >= 0.95f) SafeSkipAmber else Color(0xDD14171D),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .align(if (swipeDir == -1) Alignment.CenterStart else Alignment.CenterEnd)
+                            .padding(horizontal = 14.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (swipeDir == -1) Icons.AutoMirrored.Filled.ArrowBack else Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = null,
+                                tint = if (swipeProgress >= 0.95f) Color(0xFF111317) else SafeSkipAmber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (swipeDir == -1) "رجوع" else "تقدم",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = if (swipeProgress >= 0.95f) Color(0xFF111317) else Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Persistent Bottom Cast Mini-Control Bar (NEVER affected by tabs or navigation!)
             if (castState.isConnected && castState.currentProfile != null) {
                 BrowserCastMiniBar(
                     castState = castState,
@@ -760,6 +1263,241 @@ fun WebBrowserScreen(
                         statusMessage = "تم إنهاء البث على التلفاز"
                     },
                 )
+            }
+        }
+    }
+
+    // Multi-Tab Switcher Sheet
+    if (showTabsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showTabsSheet = false },
+            containerColor = SafeSkipSurface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("التبويبات المفتوحة (${tabs.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalButton(
+                            onClick = { openNewTab(incognito = true) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Icon(Icons.Default.VisibilityOff, null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("خاص", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { openNewTab() },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("تبويب جديد", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.heightIn(max = 380.dp),
+                ) {
+                    items(tabs, key = { it.id }) { tab ->
+                        val isActive = tab.id == activeTab.id
+                        Surface(
+                            color = if (isActive) Color(0x28F59E0B) else SafeSkipElevated,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    if (isActive) SafeSkipAmber else Color(0x18FFFFFF),
+                                    RoundedCornerShape(12.dp),
+                                )
+                                .clickable {
+                                    activeTabId = tab.id
+                                    showTabsSheet = false
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (tab.isIncognito) Icons.Default.VisibilityOff else Icons.Default.Public,
+                                    contentDescription = null,
+                                    tint = if (tab.isIncognito) SafeSkipAmber else SafeSkipTeal,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tab.title.ifBlank { tab.url },
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = tab.url,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = SafeSkipTextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (tab.detectedVideos.isNotEmpty()) {
+                                    Surface(color = SafeSkipAmber, shape = RoundedCornerShape(50)) {
+                                        Text(
+                                            text = "${tab.detectedVideos.size}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF111317),
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { closeTab(tab.id) }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "إغلاق التبويب", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    // Bookmarks & History Sheet
+    if (showBookmarksSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showBookmarksSheet = false },
+            containerColor = SafeSkipSurface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = bookmarksTabIndex == 0,
+                        onClick = { bookmarksTabIndex = 0 },
+                        leadingIcon = { Icon(Icons.Default.Bookmark, null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("المفضلة (${bookmarks.size})") },
+                    )
+                    FilterChip(
+                        selected = bookmarksTabIndex == 1,
+                        onClick = { bookmarksTabIndex = 1 },
+                        leadingIcon = { Icon(Icons.Default.History, null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("السجل (${history.size})") },
+                    )
+                    Spacer(Modifier.weight(1f))
+                    if (bookmarksTabIndex == 1 && history.isNotEmpty()) {
+                        TextButton(onClick = { history = browserRepo.clearHistory() }) {
+                            Text("مسح السجل", color = SafeSkipDanger, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.heightIn(max = 400.dp),
+                ) {
+                    if (bookmarksTabIndex == 0) {
+                        if (bookmarks.isEmpty()) {
+                            item {
+                                Text(
+                                    "لا توجد مواقع في المفضلة بعد. اضغط أيقونة النجمة ★ في شريط العنوان لحفظ أي موقع.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SafeSkipTextSecondary,
+                                    modifier = Modifier.padding(vertical = 16.dp),
+                                )
+                            }
+                        } else {
+                            items(bookmarks, key = { it.id }) { bm ->
+                                Surface(
+                                    color = SafeSkipElevated,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            showBookmarksSheet = false
+                                            navigateActiveTab(bm.url)
+                                        },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(Icons.Default.Star, null, tint = SafeSkipAmber, modifier = Modifier.size(18.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(bm.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(bm.url, style = MaterialTheme.typography.labelSmall, color = SafeSkipTextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        IconButton(
+                                            onClick = { bookmarks = browserRepo.deleteBookmark(bookmarks, bm.id) },
+                                            modifier = Modifier.size(30.dp),
+                                        ) {
+                                            Icon(Icons.Default.Delete, null, tint = SafeSkipDanger, modifier = Modifier.size(17.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if (history.isEmpty()) {
+                            item {
+                                Text(
+                                    "سجل التصفح فارغ حالياً.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SafeSkipTextSecondary,
+                                    modifier = Modifier.padding(vertical = 16.dp),
+                                )
+                            }
+                        } else {
+                            items(history, key = { "${it.url}_${it.visitedAtMs}" }) { h ->
+                                Surface(
+                                    color = SafeSkipElevated,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            showBookmarksSheet = false
+                                            navigateActiveTab(h.url)
+                                        },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(Icons.Default.History, null, tint = SafeSkipTeal, modifier = Modifier.size(18.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(h.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(h.url, style = MaterialTheme.typography.labelSmall, color = SafeSkipTextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
             }
         }
     }
@@ -782,11 +1520,11 @@ fun WebBrowserScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "الفيديوهات المكتشفة (${detectedVideos.size})",
+                        text = "الفيديوهات المكتشفة (${activeTab.detectedVideos.size})",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
-                    TextButton(onClick = { clearDetectedForNewPage() }) {
+                    TextButton(onClick = { activeTab.clearDetected() }) {
                         Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("تفريغ")
@@ -797,7 +1535,7 @@ fun WebBrowserScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.heightIn(max = 440.dp),
                 ) {
-                    items(detectedVideos, key = { it.url }) { vid ->
+                    items(activeTab.detectedVideos, key = { it.url }) { vid ->
                         DetectedVideoCard(
                             video = vid,
                             isCastConnected = castState.isConnected,
@@ -836,7 +1574,7 @@ fun WebBrowserScreen(
         }
     }
 
-    // Simplified, Clean Add-to-Playlist Bottom Sheet
+    // Simplified Add-to-Playlist Bottom Sheet
     pendingSaveProfile?.let { prof ->
         var customTitle by remember(prof.sourceUrl) { mutableStateOf(prof.title) }
         var newPlaylistName by remember { mutableStateOf("") }
@@ -890,7 +1628,6 @@ fun WebBrowserScreen(
                     }
                 }
 
-                // Inline quick create new playlist
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -923,10 +1660,6 @@ fun WebBrowserScreen(
     }
 }
 
-/**
- * Persistent Cast Mini-Control Bar pinned below the WebView while casting.
- * Completely independent of WebView navigation, Back/Forward, or page reloads!
- */
 @Composable
 private fun BrowserCastMiniBar(
     castState: CastPlaybackState,
@@ -978,7 +1711,6 @@ private fun BrowserCastMiniBar(
                     }
                 }
 
-                // Compact remote transport + Save to Playlist + Disconnect
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { onSeekBy(-10_000L) }, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Default.Replay10, contentDescription = "-10ث", modifier = Modifier.size(20.dp))
