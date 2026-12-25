@@ -186,10 +186,8 @@ private object MediaSnifferRules {
         ".svg", ".ico", ".css", ".js", ".woff", ".woff2", ".ttf", ".json", ".xml", ".html", ".php",
     )
 
-    fun isBlockedAdHost(url: String): Boolean {
-        val lower = url.lowercase()
-        return adDomainKeywords.any { lower.contains(it) }
-    }
+    fun isBlockedAdHost(url: String): Boolean =
+        app.safeskip.player.browser.AdBlockerShield.isBlockedAdUrl(url)
 
     fun inferQualityFromUrl(url: String): String {
         val lower = url.lowercase()
@@ -513,6 +511,8 @@ fun WebBrowserScreen(
     var showDetectedSheet by remember { mutableStateOf(false) }
     var pendingSaveProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var blockedRedirectUrl by remember { mutableStateOf<String?>(null) }
+    var allowedExternalUrlOnce by remember { mutableStateOf<String?>(null) }
 
     val isCurrentBookmarked = remember(bookmarks, activeTab.url) {
         bookmarks.any { it.url.equals(activeTab.url, ignoreCase = true) }
@@ -693,12 +693,16 @@ fun WebBrowserScreen(
                     if (!url.isNullOrBlank()) {
                         mainHandler.post {
                             tab.clearDetected()
+                            blockedRedirectUrl = null
                             tab.url = url
                             tab.canGoBack = view?.canGoBack() == true
                             tab.canGoForward = view?.canGoForward() == true
                             if (!tab.isIncognito) {
                                 browserRepo.saveLastUrl(url)
                             }
+                        }
+                        if (adBlockerEnabled) {
+                            view?.evaluateJavascript(app.safeskip.player.browser.AdBlockerShield.STRICT_AD_SHIELD_JS, null)
                         }
                     }
                 }
@@ -711,6 +715,9 @@ fun WebBrowserScreen(
                             history = browserRepo.recordHistory(history, url, tab.title)
                         }
                     }
+                    if (adBlockerEnabled) {
+                        view?.evaluateJavascript(app.safeskip.player.browser.AdBlockerShield.STRICT_AD_SHIELD_JS, null)
+                    }
                     view?.evaluateJavascript(MediaSnifferRules.JS_SNIFFER_SCRIPT, null)
                 }
 
@@ -720,8 +727,27 @@ fun WebBrowserScreen(
                 ): Boolean {
                     val target = request?.url?.toString() ?: return false
                     if (!target.startsWith("http://") && !target.startsWith("https://")) return true
-                    if (adBlockerEnabled && MediaSnifferRules.isBlockedAdHost(target)) {
-                        blockedPopupsCount++
+                    if (!adBlockerEnabled) return false
+
+                    if (allowedExternalUrlOnce == target) {
+                        allowedExternalUrlOnce = null
+                        return false
+                    }
+
+                    // 1. Always silently block known ad / popunder / explicit domains
+                    if (app.safeskip.player.browser.AdBlockerShield.isBlockedAdUrl(target)) {
+                        mainHandler.post { blockedPopupsCount++ }
+                        return true
+                    }
+
+                    // 2. Block suspicious same-tab cross-origin redirect hijacks on streaming sites
+                    if (request.isForMainFrame &&
+                        app.safeskip.player.browser.AdBlockerShield.isSuspiciousCrossOriginRedirect(tab.url, target)
+                    ) {
+                        mainHandler.post {
+                            blockedPopupsCount++
+                            blockedRedirectUrl = target
+                        }
                         return true
                     }
                     return false
@@ -732,7 +758,7 @@ fun WebBrowserScreen(
                     request: WebResourceRequest?,
                 ): WebResourceResponse? {
                     val reqUrl = request?.url?.toString() ?: return null
-                    if (adBlockerEnabled && MediaSnifferRules.isBlockedAdHost(reqUrl)) {
+                    if (adBlockerEnabled && app.safeskip.player.browser.AdBlockerShield.isBlockedAdUrl(reqUrl)) {
                         mainHandler.post { blockedPopupsCount++ }
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
@@ -1219,6 +1245,60 @@ fun WebBrowserScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
+            if (blockedRedirectUrl != null) {
+                val blockedHost = app.safeskip.player.browser.AdBlockerShield.baseDomain(blockedRedirectUrl!!)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF231819))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Shield, null, tint = SafeSkipAmber, modifier = Modifier.size(15.dp))
+                        Text(
+                            text = "تم حظر تحويل خارجي مشبوه: $blockedHost",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SafeSkipTextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "السماح",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SafeSkipAmber,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                val target = blockedRedirectUrl
+                                blockedRedirectUrl = null
+                                if (target != null) {
+                                    allowedExternalUrlOnce = target
+                                    activeTab.webView?.loadUrl(target)
+                                }
+                            },
+                        )
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "إخفاء",
+                            tint = SafeSkipTextSecondary,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clickable { blockedRedirectUrl = null },
+                        )
+                    }
+                }
+            }
+
             if (statusMessage != null) {
                 Row(
                     modifier = Modifier
