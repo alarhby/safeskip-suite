@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -433,10 +434,13 @@ fun WebBrowserScreen(
     playlists: List<UserPlaylist>,
     castController: SafeSkipCastController,
     castState: CastPlaybackState,
+    activeDownloadsCount: Int,
     onPlayExtracted: (SafeSkipProfile) -> Unit,
     onOpenInXmlStudio: (SafeSkipProfile) -> Unit,
     onAddToPlaylist: (playlistId: String, item: SafeSkipProfile) -> Unit,
     onCreatePlaylist: (name: String) -> Unit,
+    onDownloadVideo: (DetectedWebVideo) -> Unit,
+    onOpenDownloads: () -> Unit,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -974,6 +978,19 @@ fun WebBrowserScreen(
                                     showOverflowMenu = false
                                     bookmarksTabIndex = 0
                                     showBookmarksSheet = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (activeDownloadsCount > 0) "التحميلات ($activeDownloadsCount نشط)" else "التحميلات",
+                                        fontWeight = if (activeDownloadsCount > 0) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.Download, null, tint = SafeSkipTeal) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenDownloads()
                                 },
                             )
                             DropdownMenuItem(
@@ -1562,6 +1579,11 @@ fun WebBrowserScreen(
                             onAddToPlaylist = {
                                 pendingSaveProfile = toProfile(vid)
                             },
+                            onDownload = {
+                                onDownloadVideo(vid)
+                                showDetectedSheet = false
+                                statusMessage = "بدأ التحميل السريع! افتح «التحميلات» من قائمة ⋮ لمتابعة السرعة والتقدم"
+                            },
                             onOpenStudio = {
                                 showDetectedSheet = false
                                 onOpenInXmlStudio(toProfile(vid))
@@ -1769,6 +1791,7 @@ private fun DetectedVideoCard(
     onPlay: () -> Unit,
     onCastDirect: () -> Unit,
     onAddToPlaylist: () -> Unit,
+    onDownload: () -> Unit,
     onOpenStudio: () -> Unit,
 ) {
     val sizeText = formatFileSize(video.fileSizeBytes)
@@ -1861,22 +1884,22 @@ private fun DetectedVideoCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Button(
                     onClick = onPlay,
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 6.dp),
+                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 4.dp),
                     shape = RoundedCornerShape(8.dp),
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(3.dp))
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(2.dp))
                     Text("تشغيل", fontSize = 11.sp, maxLines = 1)
                 }
                 FilledTonalButton(
                     onClick = onCastDirect,
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 6.dp),
+                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 4.dp),
                     shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = if (isCastConnected) Color(0x3314B8A6) else SafeSkipSurface,
@@ -1886,21 +1909,32 @@ private fun DetectedVideoCard(
                         imageVector = if (isCastConnected) Icons.Default.CastConnected else Icons.Default.Cast,
                         contentDescription = null,
                         tint = SafeSkipTeal,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(14.dp),
                     )
-                    Spacer(Modifier.width(3.dp))
+                    Spacer(Modifier.width(2.dp))
                     Text("للتلفاز", fontSize = 11.sp, maxLines = 1)
                 }
                 FilledTonalButton(
+                    onClick = onDownload,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 4.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color(0x28F59E0B)),
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = "تحميل", tint = SafeSkipAmber, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text("تحميل", fontSize = 11.sp, color = SafeSkipAmber, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                FilledTonalButton(
                     onClick = onAddToPlaylist,
-                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 8.dp),
+                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 7.dp),
                     shape = RoundedCornerShape(8.dp),
                 ) {
                     Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = "للقائمة", modifier = Modifier.size(16.dp))
                 }
                 OutlinedButton(
                     onClick = onOpenStudio,
-                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 8.dp),
+                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 7.dp),
                     shape = RoundedCornerShape(8.dp),
                 ) {
                     Icon(Icons.Default.ContentCut, contentDescription = "XML", modifier = Modifier.size(15.dp))

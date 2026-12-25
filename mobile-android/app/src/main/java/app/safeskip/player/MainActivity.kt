@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,8 +30,11 @@ import androidx.compose.ui.unit.LayoutDirection
 import app.safeskip.player.cast.SafeSkipCastController
 import app.safeskip.player.data.LibraryRepository
 import app.safeskip.player.data.PlaylistRepository
+import app.safeskip.player.download.DownloadStatus
+import app.safeskip.player.download.TurboDownloadManager
 import app.safeskip.player.model.SafeSkipProfile
 import app.safeskip.player.model.SourceType
+import app.safeskip.player.ui.DownloadsScreen
 import app.safeskip.player.ui.LibraryScreen
 import app.safeskip.player.ui.PlayerScreen
 import app.safeskip.player.ui.SafeSkipBg
@@ -94,9 +98,14 @@ private fun SafeSkipAppRoot(
     val repository = remember { LibraryRepository() }
     val playlistRepo = remember { PlaylistRepository(context.applicationContext) }
 
-    // App-wide persistent Google Cast controller — NEVER affected by browser navigation or back!
+    // App-wide persistent Google Cast controller & Turbo Multi-Connection Download Manager
     val castController = remember { SafeSkipCastController(context.applicationContext) }
     val castState by castController.state.collectAsState()
+    val downloadManager = remember { TurboDownloadManager(context.applicationContext) }
+    val downloadTasks by downloadManager.tasks.collectAsState()
+    val activeDownloadsCount = downloadTasks.count {
+        it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED
+    }
 
     DisposableEffect(Unit) {
         onDispose { castController.release() }
@@ -116,6 +125,7 @@ private fun SafeSkipAppRoot(
     var playlists by remember { mutableStateOf(playlistRepo.loadPlaylists()) }
     var activeProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
     var studioProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
+    var showDownloadsScreen by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
@@ -186,9 +196,7 @@ private fun SafeSkipAppRoot(
 
     val current = activeProfile
     if (current != null) {
-        androidx.activity.compose.BackHandler {
-            activeProfile = null
-        }
+        BackHandler { activeProfile = null }
         PlayerScreen(
             profile = current,
             serverBaseUrl = serverUrl,
@@ -206,6 +214,25 @@ private fun SafeSkipAppRoot(
                         if (iv.id == intervalId) iv.copy(enabled = !iv.enabled) else iv
                     },
                 )
+            },
+        )
+    } else if (showDownloadsScreen) {
+        DownloadsScreen(
+            downloadManager = downloadManager,
+            onBack = { showDownloadsScreen = false },
+            onPlayDownloaded = { localProf ->
+                showDownloadsScreen = false
+                activeProfile = localProf
+            },
+            onEditXmlDownloaded = { localProf ->
+                showDownloadsScreen = false
+                studioProfile = localProf
+                selectedTab = HomeTab.XML_STUDIO
+            },
+            onCastDownloaded = { localProf ->
+                castController.castOrQueueProfile(localProf)
+                showDownloadsScreen = false
+                activeProfile = localProf
             },
         )
     } else {
@@ -278,6 +305,7 @@ private fun SafeSkipAppRoot(
                             playlists = playlists,
                             castController = castController,
                             castState = castState,
+                            activeDownloadsCount = activeDownloadsCount,
                             onPlayExtracted = { extracted ->
                                 activeProfile = extracted
                             },
@@ -290,6 +318,18 @@ private fun SafeSkipAppRoot(
                             },
                             onCreatePlaylist = { name ->
                                 playlists = playlistRepo.createPlaylist(playlists, name)
+                            },
+                            onDownloadVideo = { vid ->
+                                downloadManager.enqueueDownload(
+                                    title = vid.pageTitle.ifBlank { vid.host },
+                                    url = vid.url,
+                                    sourceType = vid.sourceType,
+                                    headers = vid.headers,
+                                    qualityLabel = vid.qualityLabel,
+                                )
+                            },
+                            onOpenDownloads = {
+                                showDownloadsScreen = true
                             },
                         )
                     }
