@@ -21,9 +21,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
@@ -31,11 +33,13 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Title
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
@@ -48,9 +52,11 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,19 +64,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import app.safeskip.player.model.SafeSkipProfile
 import app.safeskip.player.model.SkipAction
 import app.safeskip.player.model.SkipCategory
 import app.safeskip.player.model.SkipInterval
 import app.safeskip.player.model.SourceType
+import app.safeskip.player.player.ExoPlayerFactory
 import app.safeskip.player.player.SkipEngine
 import app.safeskip.player.player.SourceResolver
 import app.safeskip.player.xml.SafeSkipXmlParser
 import app.safeskip.player.xml.SafeSkipXmlSerializer
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -118,7 +125,7 @@ fun XmlEditorScreen(
     var durationMs by remember { mutableLongStateOf((profile.durationSec * 1000).toLong()) }
     var previewSkipEnabled by remember { mutableStateOf(false) }
 
-    // Pinch-to-Zoom Timeline state (1x = full video, up to 40x = sub-second 0.1s ruler)
+    // Pinch-to-Zoom Timeline state
     var timelineZoom by remember { mutableFloatStateOf(1f) }
     var zoomWindowCenterMs by remember { mutableLongStateOf(0L) }
 
@@ -131,7 +138,9 @@ fun XmlEditorScreen(
     var draftLabel by remember { mutableStateOf("") }
 
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var showUrlDialog by remember { mutableStateOf(false) }
+    var showTitleDialog by remember { mutableStateOf(false) }
     var showXmlPreviewDialog by remember { mutableStateOf(false) }
 
     val skipEngine = remember { SkipEngine() }
@@ -144,7 +153,7 @@ fun XmlEditorScreen(
     val exoPlayer = remember(resolved?.playableUrl, profile.httpHeaders) {
         val url = resolved?.playableUrl
         if (url.isNullOrBlank() || resolved.isWebEmbed) null
-        else app.safeskip.player.player.ExoPlayerFactory.build(context, profile.httpHeaders).apply {
+        else ExoPlayerFactory.build(context, profile.httpHeaders).apply {
             setMediaItem(MediaItem.fromUri(url))
             prepare()
             playWhenReady = false
@@ -153,12 +162,9 @@ fun XmlEditorScreen(
 
     DisposableEffect(exoPlayer) {
         skipEngine.reset()
-        onDispose {
-            exoPlayer?.release()
-        }
+        onDispose { exoPlayer?.release() }
     }
 
-    // Track live playback position + keep zoomed window centered on playhead when playing
     LaunchedEffect(exoPlayer, profile.intervals, previewSkipEnabled) {
         val player = exoPlayer ?: return@LaunchedEffect
         while (true) {
@@ -179,7 +185,6 @@ fun XmlEditorScreen(
         }
     }
 
-    // Max zoom scales dynamically so even long 2-hour movies can zoom down to a 4-second sub-second view!
     val maxZoom = remember(durationMs) {
         if (durationMs <= 4_000L) 8f
         else (durationMs.toFloat() / 4_000f).coerceIn(10f, 180f)
@@ -193,7 +198,6 @@ fun XmlEditorScreen(
         timelineZoom = next
     }
 
-    // Compute visible timeline window [windowStartMs, windowEndMs] safely (never empty range!)
     val safeDurationMs = durationMs.coerceAtLeast(2_000L)
     val minSpanMs = minOf(2_000L, safeDurationMs)
     val visibleSpanMs = (safeDurationMs.toFloat() / timelineZoom).toLong().coerceIn(minSpanMs, safeDurationMs)
@@ -201,7 +205,6 @@ fun XmlEditorScreen(
         .coerceIn(0L, (safeDurationMs - visibleSpanMs).coerceAtLeast(0L))
     val windowEndMs = (windowStartMs + visibleSpanMs).coerceAtMost(safeDurationMs)
 
-    // SAF: Pick local video file
     val pickVideoLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -226,11 +229,10 @@ fun XmlEditorScreen(
             durationMs = 0L
             timelineZoom = 1f
             zoomWindowCenterMs = 0L
-            statusBanner = "تم تحميل الفيديو — اسحب بإصبعين على المشغّل أو الشريط لتكبير أجزاء الثانية."
+            statusBanner = "تم تحميل الفيديو — اسحب بإصبعين للتكبير الدقيق"
         }
     }
 
-    // SAF: Open existing XML to edit
     val openXmlLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -243,15 +245,14 @@ fun XmlEditorScreen(
                     } else {
                         parsed
                     }
-                    statusBanner = "تم فتح ملف XML (${parsed.intervals.size} فترة) للتعديل."
+                    statusBanner = "تم فتح ملف XML (${parsed.intervals.size} فترة)"
                 }
             } catch (e: Exception) {
-                statusBanner = "تعذّر فتح ملف XML: ${e.localizedMessage}"
+                statusBanner = "تعذّر فتح XML: ${e.localizedMessage}"
             }
         }
     }
 
-    // SAF: Save generated XML file locally to device storage
     val saveXmlLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/xml"),
     ) { uri: Uri? ->
@@ -262,11 +263,19 @@ fun XmlEditorScreen(
                     out.write(xml.toByteArray(Charsets.UTF_8))
                 }
                 onSaveToLocalLibrary(profile)
-                statusBanner = "تم حفظ ملف XML بنجاح في جهازك!"
+                statusBanner = "تم حفظ ملف XML بنجاح ✓"
             } catch (e: Exception) {
-                statusBanner = "فشل حفظ ملف XML: ${e.localizedMessage}"
+                statusBanner = "فشل الحفظ: ${e.localizedMessage}"
             }
         }
+    }
+
+    fun triggerSaveXml() {
+        val safeName = profile.title
+            .ifBlank { "safeskip_${System.currentTimeMillis()}" }
+            .replace(Regex("""[^\w\u0600-\u06FF-]+"""), "_")
+            .take(40)
+        saveXmlLauncher.launch("$safeName.xml")
     }
 
     fun seekBy(deltaMs: Long) {
@@ -293,11 +302,11 @@ fun XmlEditorScreen(
         val start = draftStartMs
         val end = draftEndMs
         if (start == null || end == null) {
-            statusBanner = "يرجى تحديد نقطة البداية والنهاية أولاً."
+            statusBanner = "حدّد البداية والنهاية أولاً"
             return
         }
         if (end <= start + 50L) {
-            statusBanner = "وقت النهاية يجب أن يكون أكبر من وقت البداية."
+            statusBanner = "النهاية يجب أن تكون بعد البداية"
             return
         }
         val newInterval = SkipInterval(
@@ -317,7 +326,7 @@ fun XmlEditorScreen(
         }.sortedBy { it.startSec }
 
         profile = profile.copy(intervals = updated)
-        statusBanner = if (editingIntervalId != null) "تم تحديث الفترة الزمنية." else "تمت إضافة الفترة إلى ملف XML."
+        statusBanner = if (editingIntervalId != null) "تم تحديث الفترة" else "تمت إضافة الفترة ✓"
         editingIntervalId = null
         draftStartMs = null
         draftEndMs = null
@@ -331,40 +340,89 @@ fun XmlEditorScreen(
             putExtra(Intent.EXTRA_SUBJECT, "${profile.title.ifBlank { "safeskip" }}.xml")
             putExtra(Intent.EXTRA_TEXT, xml)
         }
-        context.startActivity(Intent.createChooser(intent, "مشاركة ملف SafeSkip XML"))
+        context.startActivity(Intent.createChooser(intent, "مشاركة ملف XML"))
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("استوديو XML الدقيق", fontWeight = FontWeight.Bold)
-                        Text(
-                            "اسحب بإصبعين لتمديد الشريط وعرض أجزاء الثانية",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SafeSkipTextSecondary,
-                        )
-                    }
+                    Text(
+                        text = profile.title.ifBlank { "استوديو XML" },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = SafeSkipSurface),
                 actions = {
-                    IconButton(onClick = { showXmlPreviewDialog = true }) {
-                        Icon(Icons.Default.Code, contentDescription = "معاينة XML", tint = SafeSkipTextPrimary)
+                    IconButton(onClick = { pickVideoLauncher.launch(arrayOf("video/*")) }) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = "فيديو محلي", tint = SafeSkipTextPrimary)
                     }
-                    IconButton(onClick = { shareXmlText() }) {
-                        Icon(Icons.Default.Share, contentDescription = "مشاركة XML", tint = SafeSkipTeal)
+                    if (profile.sourceUrl.isNotBlank()) {
+                        IconButton(
+                            onClick = {
+                                onSaveToLocalLibrary(profile)
+                                onTestInPlayer(profile)
+                            },
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = "تشغيل بالمشغّل", tint = SafeSkipTeal)
+                        }
                     }
-                    IconButton(
-                        onClick = {
-                            val safeName = profile.title
-                                .ifBlank { "safeskip_${System.currentTimeMillis()}" }
-                                .replace(Regex("""[^\w\u0600-\u06FF-]+"""), "_")
-                                .take(40)
-                            saveXmlLauncher.launch("$safeName.xml")
-                        },
-                    ) {
+                    IconButton(onClick = { triggerSaveXml() }) {
                         Icon(Icons.Default.Save, contentDescription = "حفظ XML", tint = SafeSkipAmber)
+                    }
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "المزيد")
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                            containerColor = SafeSkipElevated,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("رابط بث مباشر") },
+                                leadingIcon = { Icon(Icons.Default.Link, null, tint = SafeSkipTeal) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showUrlDialog = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("فتح ملف XML للتعديل") },
+                                leadingIcon = { Icon(Icons.Default.UploadFile, null, tint = SafeSkipAmber) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    openXmlLauncher.launch(arrayOf("text/xml", "application/xml", "*/*"))
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("تعديل عنوان الفيديو") },
+                                leadingIcon = { Icon(Icons.Default.Title, null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showTitleDialog = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("معاينة كود XML") },
+                                leadingIcon = { Icon(Icons.Default.Code, null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showXmlPreviewDialog = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("مشاركة ملف XML") },
+                                leadingIcon = { Icon(Icons.Default.Share, null, tint = SafeSkipTeal) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    shareXmlText()
+                                },
+                            )
+                        }
                     }
                 },
             )
@@ -375,244 +433,162 @@ fun XmlEditorScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Top Source Action Row
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    StudioSourcePill(
-                        icon = Icons.Default.FolderOpen,
-                        label = "فيديو محلي",
-                        accent = SafeSkipAmber,
-                        onClick = { pickVideoLauncher.launch(arrayOf("video/*")) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    StudioSourcePill(
-                        icon = Icons.Default.Link,
-                        label = "رابط بث",
-                        accent = SafeSkipTeal,
-                        onClick = { showUrlDialog = true },
-                        modifier = Modifier.weight(1f),
-                    )
-                    StudioSourcePill(
-                        icon = Icons.Default.UploadFile,
-                        label = "فتح XML",
-                        accent = SafeSkipTextPrimary,
-                        onClick = { openXmlLauncher.launch(arrayOf("text/xml", "application/xml", "*/*")) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-
             if (statusBanner != null) {
                 item {
-                    Surface(
-                        color = SafeSkipElevated,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(SafeSkipElevated)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = statusBanner!!,
                             color = SafeSkipTeal,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = null,
+                            tint = SafeSkipTextSecondary,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clickable { statusBanner = null },
                         )
                     }
                 }
             }
 
-            // Cinema Video Viewport + Pinch-to-Zoom Sub-Second Timeline Deck
+            // Compact Player + Pinch-to-Zoom Timeline + Transport Deck
             item {
-                Surface(
-                    color = SafeSkipSurface,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SafeSkipSurface)
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    // 16:9 Video Viewport (Pinch-to-Zoom enabled!)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black)
+                            .pointerInput(maxZoom) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    if (zoom != 1f) applyZoomFactor(zoom)
+                                    if (timelineZoom > 1.05f && abs(pan.x) > 1.5f) {
+                                        val msPerPx = visibleSpanMs.toFloat() / size.width.toFloat().coerceAtLeast(1f)
+                                        val deltaMs = (-pan.x * msPerPx).toLong()
+                                        zoomWindowCenterMs = (zoomWindowCenterMs + deltaMs).coerceIn(0L, safeDurationMs)
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        // Video Player Viewport — supports TWO-FINGER PINCH to expand the timeline!
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(16f / 9f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black)
-                                .pointerInput(maxZoom) {
-                                    detectTransformGestures { _, pan, zoom, _ ->
-                                        if (zoom != 1f) {
-                                            applyZoomFactor(zoom)
-                                        }
-                                        if (timelineZoom > 1.05f && kotlin.math.abs(pan.x) > 1.5f) {
-                                            val msPerPx = visibleSpanMs.toFloat() / size.width.toFloat().coerceAtLeast(1f)
-                                            val deltaMs = (-pan.x * msPerPx).toLong()
-                                            zoomWindowCenterMs = (zoomWindowCenterMs + deltaMs).coerceIn(0L, safeDurationMs)
-                                        }
+                        if (exoPlayer != null) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    PlayerView(ctx).apply {
+                                        player = exoPlayer
+                                        useController = false
                                     }
                                 },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (exoPlayer != null) {
-                                AndroidView(
-                                    factory = { ctx ->
-                                        PlayerView(ctx).apply {
-                                            player = exoPlayer
-                                            useController = false
-                                        }
-                                    },
-                                    update = { it.player = exoPlayer },
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clickable {
-                                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                                        },
-                                )
-                            } else {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.padding(16.dp),
-                                ) {
-                                    Icon(Icons.Default.ContentCut, contentDescription = null, tint = SafeSkipAmber, modifier = Modifier.size(36.dp))
-                                    Text(
-                                        "اختر فيديو محلياً أو رابط بث للبدء",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = SafeSkipTextSecondary,
-                                    )
-                                }
-                            }
-
-                            // Floating Live Millisecond Timecode Badge on Player
-                            Surface(
-                                color = Color(0xCC0D0F12),
-                                shape = RoundedCornerShape(8.dp),
+                                update = { it.player = exoPlayer },
                                 modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(8.dp),
-                            ) {
-                                Text(
-                                    text = "${formatPreciseTimeMs(currentPosMs, hundredths = true)} / ${formatPreciseTimeMs(durationMs)}",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = SafeSkipAmber,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
-                            }
-
-                            // Floating Zoom Indicator Badge
-                            if (timelineZoom > 1.05f) {
-                                Surface(
-                                    color = Color(0xCC14B8A6),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(8.dp)
-                                        .clickable { timelineZoom = 1f },
-                                ) {
-                                    Text(
-                                        text = "تمديد ${String.format(Locale.US, "%.1f", timelineZoom)}x • نافذة ${String.format(Locale.US, "%.1f", visibleSpanMs / 1000f)}ث",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF0A1413),
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        // Zoom Control Bar + Sub-second Precision Indicator
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                FilledTonalIconButton(
-                                    onClick = { applyZoomFactor(0.6f) },
-                                    modifier = Modifier.size(32.dp),
-                                ) {
-                                    Icon(Icons.Default.ZoomOut, contentDescription = "تصغير الشريط", modifier = Modifier.size(16.dp))
-                                }
-                                Surface(
-                                    color = if (timelineZoom > 1.05f) Color(0x3314B8A6) else SafeSkipElevated,
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.clickable {
-                                        timelineZoom = if (timelineZoom > 1.05f) 1f else (maxZoom * 0.25f).coerceAtLeast(4f)
-                                        zoomWindowCenterMs = currentPosMs
+                                    .fillMaxSize()
+                                    .clickable {
+                                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                     },
-                                ) {
-                                    Text(
-                                        text = if (timelineZoom <= 1.05f) "1x (كامل)" else "${String.format(Locale.US, "%.1f", timelineZoom)}x",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (timelineZoom > 1.05f) SafeSkipTeal else SafeSkipTextPrimary,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    )
-                                }
-                                FilledTonalIconButton(
-                                    onClick = { applyZoomFactor(1.75f) },
-                                    modifier = Modifier.size(32.dp),
-                                ) {
-                                    Icon(Icons.Default.ZoomIn, contentDescription = "تمديد الشريط لأجزاء الثانية", modifier = Modifier.size(16.dp))
-                                }
-                            }
-
+                            )
+                        } else {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(SafeSkipElevated)
+                                    .clickable { pickVideoLauncher.launch(arrayOf("video/*")) }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                             ) {
-                                Icon(
-                                    Icons.Default.Shield,
-                                    contentDescription = null,
-                                    tint = if (previewSkipEnabled) SafeSkipTeal else SafeSkipTextSecondary,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text("معاينة التخطي", style = MaterialTheme.typography.labelSmall)
-                                Switch(
-                                    checked = previewSkipEnabled,
-                                    onCheckedChange = { previewSkipEnabled = it },
-                                )
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = SafeSkipAmber, modifier = Modifier.size(20.dp))
+                                Text("اختر فيديو للبدء", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
 
-                        // Pinch-to-Zoom Sub-Second Visual Timeline with Dynamic Time Ruler
-                        ZoomableSubSecondTimeline(
-                            currentPosMs = currentPosMs,
-                            windowStartMs = windowStartMs,
-                            windowEndMs = windowEndMs,
-                            durationMs = safeDurationMs,
-                            intervals = profile.intervals,
-                            draftStartMs = draftStartMs,
-                            draftEndMs = draftEndMs,
-                            onSeek = { seekAbsolute(it) },
-                            onPinchZoom = { factor -> applyZoomFactor(factor) },
+                        // Floating Timecode Pill
+                        Text(
+                            text = "${formatPreciseTimeMs(currentPosMs, hundredths = true)} / ${formatPreciseTimeMs(durationMs)}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = SafeSkipAmber,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0xCC0D0F12))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
                         )
 
-                        // Ergonomic Transport & 0.1s Frame-Step Deck
+                        // Floating Zoom Level Pill (tap to reset 1x)
+                        if (timelineZoom > 1.05f) {
+                            Text(
+                                text = "${String.format(Locale.US, "%.1f", timelineZoom)}x",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF0A1413),
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(SafeSkipTeal)
+                                    .clickable { timelineZoom = 1f }
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+
+                    // Pinch-to-Zoom Sub-Second Visual Timeline
+                    ZoomableSubSecondTimeline(
+                        currentPosMs = currentPosMs,
+                        windowStartMs = windowStartMs,
+                        windowEndMs = windowEndMs,
+                        intervals = profile.intervals,
+                        draftStartMs = draftStartMs,
+                        draftEndMs = draftEndMs,
+                        onSeek = { seekAbsolute(it) },
+                        onPinchZoom = { applyZoomFactor(it) },
+                    )
+
+                    // Single Unified Compact Control Strip (Transport + Zoom + Auto-Skip Preview)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            PrecisionStepButton("-1ث") { seekBy(-1000L) }
-                            PrecisionStepButton("-0.1ث", highlighted = true) { seekBy(-100L) }
+                            CompactStepChip("-1ث") { seekBy(-1000L) }
+                            CompactStepChip("-0.1", highlighted = true) { seekBy(-100L) }
                             FilledIconButton(
                                 onClick = {
-                                    exoPlayer?.let { p ->
-                                        if (p.isPlaying) p.pause() else p.play()
-                                    }
+                                    exoPlayer?.let { p -> if (p.isPlaying) p.pause() else p.play() }
                                 },
-                                modifier = Modifier.size(48.dp),
+                                modifier = Modifier.size(38.dp),
                                 colors = IconButtonDefaults.filledIconButtonColors(
                                     containerColor = SafeSkipAmber,
                                     contentColor = Color(0xFF111317),
@@ -621,187 +597,35 @@ fun XmlEditorScreen(
                                 Icon(
                                     imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                     contentDescription = "تشغيل/إيقاف",
-                                    modifier = Modifier.size(26.dp),
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
-                            PrecisionStepButton("+0.1ث", highlighted = true) { seekBy(100L) }
-                            PrecisionStepButton("+1ث") { seekBy(1000L) }
+                            CompactStepChip("+0.1", highlighted = true) { seekBy(100L) }
+                            CompactStepChip("+1ث") { seekBy(1000L) }
                         }
-                    }
-                }
-            }
 
-            // Improved Interval Marking & Quick Selection Card
-            item {
-                Surface(
-                    color = SafeSkipSurface,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Text(
-                                text = if (editingIntervalId != null) "تعديل الفترة المحددة" else "تحديد فترة غير مرغوبة",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            if (draftStartMs != null && draftEndMs != null && draftEndMs!! > draftStartMs!!) {
-                                val spanSec = (draftEndMs!! - draftStartMs!!) / 1000.0
-                                Surface(
-                                    color = Color(0x28F59E0B),
-                                    shape = RoundedCornerShape(50),
-                                ) {
-                                    Text(
-                                        text = "المدة: ${String.format(Locale.US, "%.2f", spanSec)} ث",
-                                        color = SafeSkipAmber,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                    )
-                                }
+                            IconButton(onClick = { applyZoomFactor(0.6f) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.ZoomOut, contentDescription = "تصغير", modifier = Modifier.size(16.dp))
                             }
-                        }
-
-                        // Hero Mark IN & Mark OUT Cards with 0.1s micro-steppers
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            MarkPointCard(
-                                label = "نقطة البداية [In]",
-                                timeMs = draftStartMs,
-                                accentColor = SafeSkipTeal,
-                                onCapture = { draftStartMs = currentPosMs },
-                                onAdjust = { delta ->
-                                    val base = draftStartMs ?: currentPosMs
-                                    val next = (base + delta).coerceAtLeast(0L)
-                                    draftStartMs = next
-                                    seekAbsolute(next)
+                            IconButton(onClick = { applyZoomFactor(1.75f) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.ZoomIn, contentDescription = "تكبير", modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    previewSkipEnabled = !previewSkipEnabled
+                                    statusBanner = if (previewSkipEnabled) "معاينة التخطي مفعّلة" else "معاينة التخطي متوقفة"
                                 },
-                                modifier = Modifier.weight(1f),
-                            )
-                            MarkPointCard(
-                                label = "نقطة النهاية [Out]",
-                                timeMs = draftEndMs,
-                                accentColor = SafeSkipAmber,
-                                onCapture = { draftEndMs = currentPosMs },
-                                onAdjust = { delta ->
-                                    val base = draftEndMs ?: currentPosMs
-                                    val next = (base + delta).coerceAtLeast(0L)
-                                    draftEndMs = next
-                                    seekAbsolute(next)
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-
-                        // Quick Duration Presets
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("مدة سريعة:", style = MaterialTheme.typography.labelSmall, color = SafeSkipTextSecondary)
-                            listOf(3, 5, 10, 15, 30, 60).forEach { sec ->
-                                AssistChip(
-                                    onClick = {
-                                        val start = draftStartMs ?: currentPosMs
-                                        draftStartMs = start
-                                        draftEndMs = start + sec * 1000L
-                                    },
-                                    label = { Text("+${sec}ث", fontSize = 12.sp) },
-                                )
-                            }
-                        }
-
-                        // Category Chips
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            SkipCategory.entries.forEach { cat ->
-                                FilterChip(
-                                    selected = draftCategory == cat,
-                                    onClick = { draftCategory = cat },
-                                    leadingIcon = {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(cat.colorHex)),
-                                        )
-                                    },
-                                    label = { Text(cat.labelAr, fontSize = 12.sp) },
-                                )
-                            }
-                        }
-
-                        // Action Selector (Skip / Blur / Mute)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            SkipAction.entries.forEach { act ->
-                                FilterChip(
-                                    selected = draftAction == act,
-                                    onClick = { draftAction = act },
-                                    label = { Text(act.labelAr, fontSize = 12.sp, maxLines = 1) },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = draftLabel,
-                                onValueChange = { draftLabel = it },
-                                label = { Text("وصف الفترة (اختياري)") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp),
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (editingIntervalId != null) {
-                                OutlinedButton(
-                                    onClick = {
-                                        editingIntervalId = null
-                                        draftStartMs = null
-                                        draftEndMs = null
-                                        draftLabel = ""
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                ) { Text("إلغاء") }
-                            }
-                            Button(
-                                onClick = { commitDraftInterval() },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(vertical = 12.dp),
+                                modifier = Modifier.size(30.dp),
                             ) {
-                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    if (editingIntervalId != null) "حفظ التعديل" else "إضافة الفترة إلى ملف XML",
-                                    fontWeight = FontWeight.Bold,
+                                Icon(
+                                    Icons.Default.Shield,
+                                    contentDescription = "معاينة التخطي",
+                                    tint = if (previewSkipEnabled) SafeSkipTeal else SafeSkipTextSecondary,
+                                    modifier = Modifier.size(17.dp),
                                 )
                             }
                         }
@@ -809,160 +633,256 @@ fun XmlEditorScreen(
                 }
             }
 
-            // Video Title & Export Summary
+            // Ultra-Compact Marking & Quick-Add Card
             item {
-                OutlinedTextField(
-                    value = profile.title,
-                    onValueChange = { profile = profile.copy(title = it) },
-                    label = { Text("اسم الفيديو في ملف XML") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                )
-            }
-
-            // Marked Intervals Header
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SafeSkipSurface)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "الفترات المسجّلة (${profile.intervals.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (profile.sourceUrl.isNotBlank()) {
-                        FilledTonalButton(
-                            onClick = {
-                                onSaveToLocalLibrary(profile)
-                                onTestInPlayer(profile)
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("تشغيل بالمشغّل")
-                        }
-                    }
-                }
-            }
-
-            if (profile.intervals.isEmpty()) {
-                item {
-                    Surface(
-                        color = SafeSkipSurface,
-                        shape = RoundedCornerShape(12.dp),
+                    // Compact Dual In / Out Strip
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = "اسحب بإصبعين على المشغّل أو الشريط الزمني لعرض أجزاء الثانية، ثم اضغط «نقطة البداية» و«نقطة النهاية».",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SafeSkipTextSecondary,
-                            modifier = Modifier.padding(16.dp),
+                        CompactMarkBox(
+                            label = "البداية",
+                            timeMs = draftStartMs,
+                            accent = SafeSkipTeal,
+                            onCapture = { draftStartMs = currentPosMs },
+                            onNudge = { d ->
+                                val next = ((draftStartMs ?: currentPosMs) + d).coerceAtLeast(0L)
+                                draftStartMs = next
+                                seekAbsolute(next)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        CompactMarkBox(
+                            label = "النهاية",
+                            timeMs = draftEndMs,
+                            accent = SafeSkipAmber,
+                            onCapture = { draftEndMs = currentPosMs },
+                            onNudge = { d ->
+                                val next = ((draftEndMs ?: currentPosMs) + d).coerceAtLeast(0L)
+                                draftEndMs = next
+                                seekAbsolute(next)
+                            },
+                            modifier = Modifier.weight(1f),
                         )
                     }
-                }
-            } else {
-                items(profile.intervals, key = { it.id }) { iv ->
-                    Surface(
-                        color = SafeSkipSurface,
-                        shape = RoundedCornerShape(12.dp),
+
+                    // Compact Category Chips (horizontal)
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        SkipCategory.entries.forEach { cat ->
+                            val selected = draftCategory == cat
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) Color(cat.colorHex).copy(alpha = 0.25f) else SafeSkipElevated)
+                                    .border(
+                                        1.dp,
+                                        if (selected) Color(cat.colorHex) else Color.Transparent,
+                                        RoundedCornerShape(8.dp),
+                                    )
+                                    .clickable { draftCategory = cat }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(cat.colorHex)),
+                                )
+                                Text(cat.labelAr, fontSize = 11.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                            }
+                        }
+                    }
+
+                    // Action Pills (Skip / Blur / Mute)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SkipAction.entries.forEach { act ->
+                            val selected = draftAction == act
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) SafeSkipAmber else SafeSkipElevated)
+                                    .clickable { draftAction = act }
+                                    .padding(vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = act.labelAr,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (selected) Color(0xFF111317) else SafeSkipTextPrimary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+
+                    // Inline Optional Label + Add / Save Button in ONE compact row!
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(SafeSkipBg)
+                                .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (draftLabel.isEmpty()) {
+                                Text("وصف مختصر (اختياري)", fontSize = 12.sp, color = SafeSkipTextSecondary)
+                            }
+                            BasicTextField(
+                                value = draftLabel,
+                                onValueChange = { draftLabel = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = SafeSkipTextPrimary, fontSize = 12.sp),
+                                cursorBrush = SolidColor(SafeSkipAmber),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        if (editingIntervalId != null) {
+                            IconButton(
+                                onClick = {
+                                    editingIntervalId = null
+                                    draftStartMs = null
+                                    draftEndMs = null
+                                    draftLabel = ""
+                                },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "إلغاء", tint = SafeSkipTextSecondary)
+                            }
+                        }
+
+                        Button(
+                            onClick = { commitDraftInterval() },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.height(38.dp),
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (editingIntervalId != null) "حفظ" else "إضافة",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Intervals List (compact & scannable)
+            if (profile.intervals.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "الفترات (${profile.intervals.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = SafeSkipTextSecondary,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+
+                items(profile.intervals, key = { it.id }) { iv ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SafeSkipSurface)
                             .clickable {
                                 previewSkipEnabled = true
                                 seekAbsolute((iv.startMs - 2000L).coerceAtLeast(0L))
                                 exoPlayer?.play()
-                            },
+                            }
+                            .padding(horizontal = 8.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(4.dp)
-                                    .height(42.dp)
-                                    .background(Color(iv.category.colorHex), RoundedCornerShape(4.dp)),
+                        Box(
+                            modifier = Modifier
+                                .width(4.dp)
+                                .height(32.dp)
+                                .background(Color(iv.category.colorHex), RoundedCornerShape(4.dp)),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                iv.label,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    iv.label,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    "${formatPreciseTimeMs(iv.startMs, hundredths = true)} → ${formatPreciseTimeMs(iv.endMs, hundredths = true)} • ${iv.action.labelAr}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SafeSkipTextSecondary,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    editingIntervalId = iv.id
-                                    draftStartMs = iv.startMs
-                                    draftEndMs = iv.endMs
-                                    draftCategory = iv.category
-                                    draftAction = iv.action
-                                    draftLabel = iv.label
-                                    zoomWindowCenterMs = iv.startMs
-                                    seekAbsolute(iv.startMs)
-                                },
-                            ) {
-                                Icon(Icons.Default.Edit, contentDescription = "تعديل", tint = SafeSkipAmber, modifier = Modifier.size(18.dp))
-                            }
-                            IconButton(
-                                onClick = {
-                                    profile = profile.copy(
-                                        intervals = profile.intervals.filterNot { it.id == iv.id },
-                                    )
-                                },
-                            ) {
-                                Icon(Icons.Default.Delete, contentDescription = "حذف", tint = SafeSkipDanger, modifier = Modifier.size(18.dp))
-                            }
+                            Text(
+                                "${formatPreciseTimeMs(iv.startMs, true)} → ${formatPreciseTimeMs(iv.endMs, true)} • ${iv.action.labelAr}",
+                                fontSize = 11.sp,
+                                color = SafeSkipTextSecondary,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                editingIntervalId = iv.id
+                                draftStartMs = iv.startMs
+                                draftEndMs = iv.endMs
+                                draftCategory = iv.category
+                                draftAction = iv.action
+                                draftLabel = iv.label
+                                zoomWindowCenterMs = iv.startMs
+                                seekAbsolute(iv.startMs)
+                            },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = "تعديل", tint = SafeSkipAmber, modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                profile = profile.copy(intervals = profile.intervals.filterNot { it.id == iv.id })
+                            },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = "حذف", tint = SafeSkipDanger, modifier = Modifier.size(16.dp))
                         }
                     }
-                }
-            }
-
-            // Bottom Save XML CTA
-            item {
-                Button(
-                    onClick = {
-                        val safeName = profile.title
-                            .ifBlank { "safeskip_${System.currentTimeMillis()}" }
-                            .replace(Regex("""[^\w\u0600-\u06FF-]+"""), "_")
-                            .take(40)
-                        saveXmlLauncher.launch("$safeName.xml")
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(vertical = 14.dp),
-                ) {
-                    Icon(Icons.Default.Save, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("تصدير وحفظ ملف XML على الجهاز", fontWeight = FontWeight.Bold)
                 }
             }
         }
     }
 
-    // URL Dialog
     if (showUrlDialog) {
         var inputUrl by remember { mutableStateOf(profile.sourceUrl) }
         AlertDialog(
             onDismissRequest = { showUrlDialog = false },
-            title = { Text("إدخال رابط فيديو مباشر / بث") },
+            title = { Text("رابط فيديو مباشر") },
             text = {
                 OutlinedTextField(
                     value = inputUrl,
                     onValueChange = { inputUrl = it },
-                    label = { Text("رابط MP4 / HLS (.m3u8) / Google Drive") },
+                    label = { Text("MP4 / HLS (.m3u8)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -973,13 +893,9 @@ fun XmlEditorScreen(
                         val url = inputUrl.trim()
                         if (url.isNotEmpty()) {
                             val res = SourceResolver.resolve(url, serverBaseUrl)
-                            profile = profile.copy(
-                                sourceType = res.sourceType,
-                                sourceUrl = url,
-                            )
+                            profile = profile.copy(sourceType = res.sourceType, sourceUrl = url)
                             timelineZoom = 1f
                             showUrlDialog = false
-                            statusBanner = "تم تحميل الرابط — اسحب بإصبعين لتكبير الشريط الزمني."
                         }
                     },
                 ) { Text("تحميل") }
@@ -990,17 +906,43 @@ fun XmlEditorScreen(
         )
     }
 
-    // XML Live Code Preview Dialog
+    if (showTitleDialog) {
+        var draftTitle by remember { mutableStateOf(profile.title) }
+        AlertDialog(
+            onDismissRequest = { showTitleDialog = false },
+            title = { Text("عنوان الفيديو") },
+            text = {
+                OutlinedTextField(
+                    value = draftTitle,
+                    onValueChange = { draftTitle = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        profile = profile.copy(title = draftTitle.trim())
+                        showTitleDialog = false
+                    },
+                ) { Text("حفظ") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTitleDialog = false }) { Text("إلغاء") }
+            },
+        )
+    }
+
     if (showXmlPreviewDialog) {
         val xmlText = remember(profile) { SafeSkipXmlSerializer.serialize(profile) }
         AlertDialog(
             onDismissRequest = { showXmlPreviewDialog = false },
-            title = { Text("معاينة ملف SafeSkip XML v1.0") },
+            title = { Text("كود SafeSkip XML v1.0") },
             text = {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 360.dp)
+                        .heightIn(max = 340.dp)
                         .background(SafeSkipBg, RoundedCornerShape(8.dp))
                         .verticalScroll(rememberScrollState())
                         .horizontalScroll(rememberScrollState())
@@ -1020,12 +962,12 @@ fun XmlEditorScreen(
                     onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("SafeSkip XML", xmlText))
-                        statusBanner = "تم نسخ كود XML إلى الحافظة."
+                        statusBanner = "تم نسخ XML ✓"
                         showXmlPreviewDialog = false
                     },
                 ) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("نسخ")
                 }
             },
@@ -1036,16 +978,11 @@ fun XmlEditorScreen(
     }
 }
 
-/**
- * Pinch-to-Zoom Timeline with Dynamic Sub-Second Ruler (0.1s / 0.5s / 1s / 5s / 10s / 30s).
- * Supports both two-finger pinch zoom directly on the track and single-finger tap/drag scrubbing.
- */
 @Composable
 private fun ZoomableSubSecondTimeline(
     currentPosMs: Long,
     windowStartMs: Long,
     windowEndMs: Long,
-    durationMs: Long,
     intervals: List<SkipInterval>,
     draftStartMs: Long?,
     draftEndMs: Long?,
@@ -1054,19 +991,18 @@ private fun ZoomableSubSecondTimeline(
 ) {
     val spanMs = (windowEndMs - windowStartMs).coerceAtLeast(500L)
 
-    // Choose crisp ruler step dynamically based on visible window span
     val majorStepMs: Long = when {
-        spanMs <= 4_500L -> 500L      // 0.5s major, 0.1s sub-ticks!
-        spanMs <= 12_000L -> 1_000L   // 1s major, 0.2s sub-ticks!
-        spanMs <= 35_000L -> 5_000L   // 5s major, 1s sub-ticks
-        spanMs <= 120_000L -> 15_000L // 15s major
-        spanMs <= 400_000L -> 30_000L // 30s major
-        else -> 60_000L               // 1m major
+        spanMs <= 4_500L -> 500L
+        spanMs <= 12_000L -> 1_000L
+        spanMs <= 35_000L -> 5_000L
+        spanMs <= 120_000L -> 15_000L
+        spanMs <= 400_000L -> 30_000L
+        else -> 60_000L
     }
     val subDivisions = when (majorStepMs) {
-        500L -> 5   // 100ms (0.1s) sub-ticks!
-        1_000L -> 5 // 200ms (0.2s) sub-ticks!
-        5_000L -> 5 // 1s sub-ticks
+        500L -> 5
+        1_000L -> 5
+        5_000L -> 5
         else -> 4
     }
     val minorStepMs = (majorStepMs / subDivisions).coerceAtLeast(100L)
@@ -1074,7 +1010,7 @@ private fun ZoomableSubSecondTimeline(
     val labelPaint = remember {
         android.graphics.Paint().apply {
             color = android.graphics.Color.parseColor("#A1A8B5")
-            textSize = 26f
+            textSize = 24f
             isAntiAlias = true
             typeface = android.graphics.Typeface.MONOSPACE
             textAlign = android.graphics.Paint.Align.CENTER
@@ -1084,10 +1020,10 @@ private fun ZoomableSubSecondTimeline(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(66.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .height(54.dp)
+            .clip(RoundedCornerShape(8.dp))
             .background(SafeSkipBg)
-            .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(10.dp))
+            .border(1.dp, Color(0x1EFFFFFF), RoundedCornerShape(8.dp))
             .pointerInput(windowStartMs, spanMs) {
                 detectTransformGestures { _, _, zoom, _ ->
                     if (zoom != 1f) onPinchZoom(zoom)
@@ -1105,18 +1041,18 @@ private fun ZoomableSubSecondTimeline(
                     onSeek(windowStartMs + (frac * spanMs).toLong())
                 }
             }
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 6.dp, vertical = 3.dp),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
+            if (w <= 0f || h <= 0f) return@Canvas
             val rulerBottomY = h * 0.44f
             val trackTopY = h * 0.52f
             val trackHeight = h * 0.36f
 
             fun msToX(ms: Long): Float = ((ms - windowStartMs).toFloat() / spanMs.toFloat()) * w
 
-            // Draw minor & major sub-second ruler ticks
             val firstMinor = (floor(windowStartMs.toDouble() / minorStepMs).toLong()) * minorStepMs
             val lastMinor = (ceil(windowEndMs.toDouble() / minorStepMs).toLong()) * minorStepMs
             var tick = firstMinor
@@ -1126,18 +1062,18 @@ private fun ZoomableSubSecondTimeline(
                     val isMajor = tick % majorStepMs == 0L
                     drawLine(
                         color = if (isMajor) Color(0xAAFFFFFF) else Color(0x44FFFFFF),
-                        start = Offset(x, if (isMajor) rulerBottomY - 12f else rulerBottomY - 6f),
+                        start = Offset(x, if (isMajor) rulerBottomY - 10f else rulerBottomY - 5f),
                         end = Offset(x, rulerBottomY),
-                        strokeWidth = if (isMajor) 2f else 1.2f,
+                        strokeWidth = if (isMajor) 1.8f else 1.1f,
                     )
-                    if (isMajor && x in 28f..(w - 28f)) {
+                    if (isMajor && x in 26f..(w - 26f)) {
                         val showTenths = majorStepMs < 1_000L
                         drawContext.canvas.nativeCanvas.drawText(
                             formatPreciseTimeMs(tick, hundredths = false).let {
                                 if (showTenths) it else it.substringBefore('.')
                             },
                             x,
-                            rulerBottomY - 16f,
+                            rulerBottomY - 14f,
                             labelPaint,
                         )
                     }
@@ -1145,24 +1081,21 @@ private fun ZoomableSubSecondTimeline(
                 tick += minorStepMs
             }
 
-            // Track background
             drawRoundRect(
                 color = Color(0xFF232833),
                 topLeft = Offset(0f, trackTopY),
                 size = Size(w, trackHeight),
-                cornerRadius = CornerRadius(8f, 8f),
+                cornerRadius = CornerRadius(6f, 6f),
             )
 
-            // Playback progress within visible window
             val progX = msToX(currentPosMs).coerceIn(0f, w)
             drawRoundRect(
                 color = Color(0x44FFFFFF),
                 topLeft = Offset(0f, trackTopY),
                 size = Size(progX, trackHeight),
-                cornerRadius = CornerRadius(8f, 8f),
+                cornerRadius = CornerRadius(6f, 6f),
             )
 
-            // Saved intervals clipped to visible window
             for (iv in intervals) {
                 if (iv.endMs < windowStartMs || iv.startMs > windowEndMs) continue
                 val maxStart = (w - 4f).coerceAtLeast(0f)
@@ -1172,11 +1105,10 @@ private fun ZoomableSubSecondTimeline(
                     color = Color(iv.category.colorHex).copy(alpha = if (iv.enabled) 0.9f else 0.3f),
                     topLeft = Offset(sx, trackTopY - 2f),
                     size = Size((ex - sx).coerceAtLeast(2f), trackHeight + 4f),
-                    cornerRadius = CornerRadius(5f, 5f),
+                    cornerRadius = CornerRadius(4f, 4f),
                 )
             }
 
-            // Active Draft In → Out highlight
             if (draftStartMs != null) {
                 val endVal = draftEndMs?.takeIf { it > draftStartMs } ?: (draftStartMs + minorStepMs)
                 if (endVal >= windowStartMs && draftStartMs <= windowEndMs) {
@@ -1185,142 +1117,112 @@ private fun ZoomableSubSecondTimeline(
                     val ex = msToX(endVal).coerceIn(sx, w).coerceAtLeast((sx + 5f).coerceAtMost(w))
                     drawRoundRect(
                         color = SafeSkipAmber.copy(alpha = 0.55f),
-                        topLeft = Offset(sx, trackTopY - 4f),
-                        size = Size((ex - sx).coerceAtLeast(2f), trackHeight + 8f),
-                        cornerRadius = CornerRadius(5f, 5f),
+                        topLeft = Offset(sx, trackTopY - 3f),
+                        size = Size((ex - sx).coerceAtLeast(2f), trackHeight + 6f),
+                        cornerRadius = CornerRadius(4f, 4f),
                     )
-                    // Start & End vertical pins
-                    drawLine(SafeSkipTeal, Offset(sx, rulerBottomY), Offset(sx, h), strokeWidth = 3f)
+                    drawLine(SafeSkipTeal, Offset(sx, rulerBottomY), Offset(sx, h), strokeWidth = 2.5f)
                     if (draftEndMs != null && draftEndMs > draftStartMs) {
-                        drawLine(SafeSkipAmber, Offset(ex, rulerBottomY), Offset(ex, h), strokeWidth = 3f)
+                        drawLine(SafeSkipAmber, Offset(ex, rulerBottomY), Offset(ex, h), strokeWidth = 2.5f)
                     }
                 }
             }
 
-            // Playhead vertical needle across ruler and track
             if (currentPosMs in windowStartMs..windowEndMs) {
-                drawLine(
-                    color = SafeSkipAmber,
-                    start = Offset(progX, 0f),
-                    end = Offset(progX, h),
-                    strokeWidth = 3f,
-                )
-                drawCircle(
-                    color = SafeSkipAmber,
-                    radius = 7f,
-                    center = Offset(progX, trackTopY + trackHeight / 2f),
-                )
+                drawLine(SafeSkipAmber, Offset(progX, 0f), Offset(progX, h), strokeWidth = 2.5f)
+                drawCircle(SafeSkipAmber, radius = 6f, center = Offset(progX, trackTopY + trackHeight / 2f))
             }
         }
     }
 }
 
 @Composable
-private fun StudioSourcePill(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    accent: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        color = SafeSkipSurface,
-        shape = RoundedCornerShape(12.dp),
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .border(1.dp, Color(0x18FFFFFF), RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(5.dp))
-            Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        }
-    }
-}
-
-@Composable
-private fun PrecisionStepButton(
+private fun CompactStepChip(
     label: String,
     highlighted: Boolean = false,
     onClick: () -> Unit,
 ) {
-    Surface(
-        color = if (highlighted) Color(0x24F59E0B) else SafeSkipElevated,
-        shape = RoundedCornerShape(10.dp),
+    Text(
+        text = label,
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        color = if (highlighted) SafeSkipAmber else SafeSkipTextPrimary,
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick),
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            color = if (highlighted) SafeSkipAmber else SafeSkipTextPrimary,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-        )
-    }
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (highlighted) Color(0x22F59E0B) else SafeSkipElevated)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 7.dp),
+    )
 }
 
 @Composable
-private fun MarkPointCard(
+private fun CompactMarkBox(
     label: String,
     timeMs: Long?,
-    accentColor: Color,
+    accent: Color,
     onCapture: () -> Unit,
-    onAdjust: (Long) -> Unit,
+    onNudge: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(SafeSkipElevated)
-            .border(1.dp, accentColor.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = accentColor, fontWeight = FontWeight.Bold)
-        Text(
-            text = if (timeMs != null) formatPreciseTimeMs(timeMs, hundredths = true) else "--:--.--",
-            fontFamily = FontFamily.Monospace,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
-            color = SafeSkipTextPrimary,
-        )
-        Button(
-            onClick = onCapture,
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(vertical = 6.dp),
-            shape = RoundedCornerShape(8.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = Color(0xFF111317)),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("التقاط الآن", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text(label, fontSize = 11.sp, color = accent, fontWeight = FontWeight.Bold)
+            Text(
+                text = if (timeMs != null) formatPreciseTimeMs(timeMs, hundredths = true) else "--:--.--",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = SafeSkipTextPrimary,
+            )
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            OutlinedButton(
-                onClick = { onAdjust(-100L) },
-                contentPadding = PaddingValues(0.dp),
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .height(30.dp),
-                shape = RoundedCornerShape(6.dp),
-            ) { Text("-0.1ث", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
-            OutlinedButton(
-                onClick = { onAdjust(100L) },
-                contentPadding = PaddingValues(0.dp),
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(accent)
+                    .clickable(onClick = onCapture)
+                    .padding(vertical = 5.dp),
+            ) {
+                Text("التقاط", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF111317))
+            }
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .weight(1f)
-                    .height(30.dp),
-                shape = RoundedCornerShape(6.dp),
-            ) { Text("+0.1ث", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(SafeSkipSurface)
+                    .clickable { onNudge(-100L) }
+                    .padding(horizontal = 7.dp, vertical = 5.dp),
+            ) {
+                Text("-", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(SafeSkipSurface)
+                    .clickable { onNudge(100L) }
+                    .padding(horizontal = 7.dp, vertical = 5.dp),
+            ) {
+                Text("+", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
         }
     }
 }
