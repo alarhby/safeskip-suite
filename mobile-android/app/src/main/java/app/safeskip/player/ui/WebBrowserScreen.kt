@@ -519,7 +519,19 @@ fun WebBrowserScreen(
     }
 
     fun buildHeaders(tab: BrowserTabModel, rawUrl: String, requestHeaders: Map<String, String>): Map<String, String> {
-        val cookie = runCatching { CookieManager.getInstance().getCookie(rawUrl) }.getOrNull()
+        val cm = CookieManager.getInstance()
+        val refHeader = requestHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+        val mergedCookies = listOfNotNull(
+            runCatching { cm.getCookie(rawUrl) }.getOrNull(),
+            refHeader?.let { runCatching { cm.getCookie(it) }.getOrNull() },
+            tab.url.takeIf { it.startsWith("http") }?.let { runCatching { cm.getCookie(it) }.getOrNull() },
+        )
+            .flatMap { it.split(";") }
+            .map { it.trim() }
+            .filter { it.contains("=") }
+            .distinctBy { it.substringBefore("=") }
+            .joinToString("; ")
+
         return buildMap {
             requestHeaders.forEach { (k, v) ->
                 if (k.equals("Referer", true) ||
@@ -533,8 +545,8 @@ fun WebBrowserScreen(
             if (!containsKey("Referer") && tab.url.startsWith("http")) {
                 put("Referer", tab.url)
             }
-            if (!cookie.isNullOrBlank()) {
-                put("Cookie", cookie)
+            if (mergedCookies.isNotBlank()) {
+                put("Cookie", mergedCookies)
             }
         }
     }

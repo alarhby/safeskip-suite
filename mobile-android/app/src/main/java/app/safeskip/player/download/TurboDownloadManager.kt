@@ -1,6 +1,7 @@
 package app.safeskip.player.download
 
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -95,12 +96,17 @@ data class DownloadTaskItem(
 }
 
 /**
- * High-speed Multi-Connection Accelerated Download Engine with Smart Auto-Fallback:
- * - Uses a safe zero-waste probe (Range: bytes=0-65535); if a CDN returns 200 OK (no range
- *   support or one-time token), streams directly from the open response with 128 KB buffer.
- * - If 206 Partial Content is supported, splits into N parallel connections (4x/8x/12x)
- *   writing via FileChannel, and automatically falls back to single-stream if a host rate-limits.
- * - For HLS (.m3u8), downloads segments in parallel with automatic AES-128 decryption support.
+ * Innovative 3-Tier Accelerated Video & Multi-Segment Stream Download Engine:
+ * - Tier 1 (Direct MP4/WebM/MKV): Safe zero-waste Range probe -> 4x/8x/12x parallel FileChannel
+ *   byte-range downloading with 128 KB buffers + automatic single-stream fallback on rate limits.
+ * - Tier 2 (Multi-Segment HLS / fMP4 / Disguised Segments):
+ *   * Detects #EXTM3U even on extension-less / text/plain URLs.
+ *   * Supports Master -> highest quality variant selection.
+ *   * Supports fMP4 HLS (#EXT-X-MAP init.mp4 + .m4s segments -> valid .mp4 output).
+ *   * Strips disguised PNG/JPG/GIF garbage headers before MPEG-TS 0x47 sync bytes.
+ *   * Decrypts AES-128-CBC encrypted HLS streams natively.
+ * - Tier 3 (Android System DownloadManager Fallback): If a CDN blocks OkHttp with HTTP 403,
+ *   hands off to Android's native DownloadManager with full Referer/Cookie/User-Agent headers.
  */
 class TurboDownloadManager(private val context: Context) {
 
@@ -110,9 +116,7 @@ class TurboDownloadManager(private val context: Context) {
     ).apply { mkdirs() }
 
     private val metaFile = File(context.filesDir, "safeskip_downloads_v1.json")
-
     private val httpClient: OkHttpClient = buildHighSpeedClient()
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runningJobs = ConcurrentHashMap<String, Job>()
 
@@ -137,11 +141,10 @@ class TurboDownloadManager(private val context: Context) {
             )
             .connectionPool(ConnectionPool(24, 5, TimeUnit.MINUTES))
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
+            .readTimeout(40, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
 
-        // Streaming video CDNs frequently use incomplete cert chains; mirror WebView tolerance
         runCatching {
             val trustAll = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
@@ -222,13 +225,33 @@ class TurboDownloadManager(private val context: Context) {
             } catch (_: CancellationException) {
                 // Handled by pauseTask / deleteTask
             } catch (e: Exception) {
-                updateTask(taskId) {
-                    it.copy(
-                        status = DownloadStatus.FAILED,
-                        speedBytesPerSec = 0L,
-                        activeConnections = 0,
-                        errorMessage = e.localizedMessage ?: "تعذّر إكمال التحميل",
-                    )
+                // Tier 3: If direct MP4 got HTTP 403/503, hand off to Android System DownloadManager
+                val msg = e.localizedMessage ?: "تعذّر إكمال التحميل"
+                val isDirect = item.sourceType != SourceType.HLS && !item.sourceUrl.contains(".m3u8", true)
+                val handedOff = if (isDirect && (msg.contains("403") || msg.contains("503"))) {
+                    enqueueSystemDownloadManager(item)
+                } else {
+                    false
+                }
+
+                if (handedOff) {
+                    updateTask(taskId) {
+                        it.copy(
+                            status = DownloadStatus.COMPLETED,
+                            speedBytesPerSec = 0L,
+                            activeConnections = 0,
+                            errorMessage = "تم تحويل التحميل لمدير تنزيلات النظام (Downloads/SafeSkip)",
+                        )
+                    }
+                } else {
+                    updateTask(taskId) {
+                        it.copy(
+                            status = DownloadStatus.FAILED,
+                            speedBytesPerSec = 0L,
+                            activeConnections = 0,
+                            errorMessage = msg,
+                        )
+                    }
                 }
                 persistTasks()
             } finally {
@@ -236,6 +259,25 @@ class TurboDownloadManager(private val context: Context) {
             }
         }
         runningJobs[taskId] = job
+    }
+
+    private fun enqueueSystemDownloadManager(item: DownloadTaskItem): Boolean {
+        return runCatching {
+            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return false
+            val fileName = File(item.localFilePath).name.ifBlank { "safeskip_video.mp4" }
+            val req = DownloadManager.Request(Uri.parse(item.sourceUrl))
+                .setTitle(item.title)
+                .setDescription("تحميل عبر SafeSkip")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "SafeSkip/$fileName")
+            item.headers.forEach { (k, v) ->
+                if (v.isNotBlank() && !k.equals("Range", true)) {
+                    req.addRequestHeader(k, v)
+                }
+            }
+            dm.enqueue(req)
+            true
+        }.getOrDefault(false)
     }
 
     fun pauseTask(taskId: String) {
@@ -321,7 +363,6 @@ class TurboDownloadManager(private val context: Context) {
         }
 
         try {
-            // Safe zero-waste probe: ask for first 64 KB
             val probeReq = buildRequest(item.sourceUrl, item.headers)
                 .header("Range", "bytes=0-65535")
                 .build()
@@ -338,14 +379,29 @@ class TurboDownloadManager(private val context: Context) {
                 } else if (res.code == 206) {
                     val contentRange = res.header("Content-Range").orEmpty()
                     totalBytes = contentRange.substringAfter("/", "").toLongOrNull() ?: -1L
-                    firstChunkBytes = res.body?.bytes()
+                    val bytes = res.body?.bytes()
+                    if (bytes != null && looksLikeM3u8(bytes)) {
+                        detectedAsHls = true
+                    } else {
+                        firstChunkBytes = bytes
+                    }
                 } else if (res.code == 200) {
-                    // Server ignored Range and returned the full video -> stream immediately without a 2nd request!
                     val len = res.header("Content-Length")?.toLongOrNull() ?: -1L
-                    updateTask(item.id) { it.copy(totalBytes = len.coerceAtLeast(0L), activeConnections = 1) }
-                    val bodyStream = res.body?.byteStream() ?: error("استجابة فارغة من الخادم")
-                    streamToFile(bodyStream, outFile, downloadedCounter)
-                    handledDirectly = true
+                    if (len in 1L..256_000L) {
+                        val bytes = res.body?.bytes()
+                        if (bytes != null && looksLikeM3u8(bytes)) {
+                            detectedAsHls = true
+                        } else if (bytes != null && bytes.isNotEmpty()) {
+                            outFile.writeBytes(bytes)
+                            downloadedCounter.set(bytes.size.toLong())
+                            handledDirectly = true
+                        }
+                    } else {
+                        updateTask(item.id) { it.copy(totalBytes = len.coerceAtLeast(0L), activeConnections = 1) }
+                        val bodyStream = res.body?.byteStream() ?: error("استجابة فارغة من الخادم")
+                        streamToFile(bodyStream, outFile, downloadedCounter)
+                        handledDirectly = true
+                    }
                 }
             }
 
@@ -359,7 +415,7 @@ class TurboDownloadManager(private val context: Context) {
                 val firstData = firstChunkBytes
                 val canParallel = totalBytes >= 2L * 1024L * 1024L && firstData != null && firstData.isNotEmpty()
 
-                if (canParallel && firstData != null) {
+                if (canParallel) {
                     val connections = _maxConnections.value
                     updateTask(item.id) {
                         it.copy(totalBytes = totalBytes, activeConnections = connections)
@@ -368,8 +424,7 @@ class TurboDownloadManager(private val context: Context) {
                         RandomAccessFile(outFile, "rw").use { raf ->
                             raf.setLength(totalBytes)
                             val channel = raf.channel
-                            // Write already-fetched first chunk at offset 0
-                            channel.write(ByteBuffer.wrap(firstData), 0L)
+                            channel.write(ByteBuffer.wrap(firstData!!), 0L)
                             downloadedCounter.addAndGet(firstData.size.toLong())
 
                             val remainingStart = firstData.size.toLong()
@@ -396,13 +451,11 @@ class TurboDownloadManager(private val context: Context) {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        // Host rejected multi-connection (e.g. 429/403 rate limit) -> auto-fallback to clean single GET!
                         downloadedCounter.set(0L)
                         runCatching { outFile.delete() }
                     }
                 }
 
-                // Clean single-stream GET fallback (mirrors Cast proxy behavior that always works!)
                 if (!handledDirectly) {
                     updateTask(item.id) { it.copy(activeConnections = 1) }
                     val plainReq = buildRequest(item.sourceUrl, item.headers).build()
@@ -431,6 +484,11 @@ class TurboDownloadManager(private val context: Context) {
             )
         }
         persistTasks()
+    }
+
+    private fun looksLikeM3u8(bytes: ByteArray): Boolean {
+        val head = String(bytes, 0, minOf(bytes.size, 64), Charsets.UTF_8).trimStart()
+        return head.startsWith("#EXTM3U")
     }
 
     private suspend fun streamToFile(input: InputStream, outFile: File, counter: AtomicLong) = coroutineScope {
@@ -465,9 +523,7 @@ class TurboDownloadManager(private val context: Context) {
                     .header("Range", "bytes=$currentPos-$endByte")
                     .build()
                 httpClient.newCall(req).execute().use { res ->
-                    if (res.code != 206) {
-                        error("HTTP ${res.code}")
-                    }
+                    if (res.code != 206) error("HTTP ${res.code}")
                     val input = res.body?.byteStream() ?: error("محتوى فارغ")
                     while (currentPos <= endByte) {
                         val remaining = (endByte - currentPos + 1L).coerceAtMost(buf.size.toLong()).toInt()
@@ -493,21 +549,29 @@ class TurboDownloadManager(private val context: Context) {
     }
 
     private suspend fun downloadHlsParallel(item: DownloadTaskItem) = coroutineScope {
-        val outFile = File(item.localFilePath)
-        outFile.parentFile?.mkdirs()
-
         val (mediaPlaylistUrl, playlistText) = resolveHlsMediaPlaylist(item.sourceUrl, item.headers)
         val baseUrl = URL(mediaPlaylistUrl)
 
-        // Detect optional AES-128 encryption key (#EXT-X-KEY:METHOD=AES-128,URI="...")
+        // Check for fMP4 initialization segment (#EXT-X-MAP:URI="init.mp4")
+        val mapLine = playlistText.lines().firstOrNull { it.trim().startsWith("#EXT-X-MAP") }
+        val initMapUri = mapLine?.let { Regex("""URI="([^"]+)"""").find(it)?.groupValues?.getOrNull(1) }
+        val isFmp4 = !initMapUri.isNullOrBlank()
+
+        val outFile = if (isFmp4 && item.localFilePath.endsWith(".ts", true)) {
+            File(item.localFilePath.dropLast(3) + ".mp4")
+        } else {
+            File(item.localFilePath)
+        }
+        outFile.parentFile?.mkdirs()
+
+        // Optional AES-128 decryption key
         var aesKeyBytes: ByteArray? = null
         var explicitIv: ByteArray? = null
         val keyLine = playlistText.lines().firstOrNull { it.trim().startsWith("#EXT-X-KEY") && it.contains("AES-128", true) }
         if (keyLine != null) {
             val keyUri = Regex("""URI="([^"]+)"""").find(keyLine)?.groupValues?.getOrNull(1)
             if (!keyUri.isNullOrBlank()) {
-                val resolvedKeyUrl = URL(baseUrl, keyUri).toString()
-                aesKeyBytes = fetchBytes(resolvedKeyUrl, item.headers)
+                aesKeyBytes = fetchBytes(URL(baseUrl, keyUri).toString(), item.headers)
             }
             val ivHex = Regex("""IV=0x([0-9a-fA-F]+)""").find(keyLine)?.groupValues?.getOrNull(1)
             if (!ivHex.isNullOrBlank()) {
@@ -532,6 +596,7 @@ class TurboDownloadManager(private val context: Context) {
 
         updateTask(item.id) {
             it.copy(
+                localFilePath = outFile.absolutePath,
                 totalSegments = segments.size,
                 completedSegments = 0,
                 activeConnections = parallelism,
@@ -560,30 +625,40 @@ class TurboDownloadManager(private val context: Context) {
         }
 
         try {
+            val initBytes = if (isFmp4 && initMapUri != null) {
+                fetchBytes(URL(baseUrl, initMapUri).toString(), item.headers).also {
+                    downloadedBytes.addAndGet(it.size.toLong())
+                }
+            } else {
+                null
+            }
+
             val semaphore = Semaphore(parallelism)
             val segJobs = segments.mapIndexed { idx, segUrl ->
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
-                        val segFile = File(tempDir, String.format("%06d.ts", idx))
+                        val segFile = File(tempDir, String.format("%06d.seg", idx))
                         var attempts = 0
                         while (true) {
                             try {
                                 val rawBytes = fetchBytes(segUrl, item.headers)
-                                val finalBytes = if (aesKeyBytes != null) {
+                                val decrypted = if (aesKeyBytes != null) {
                                     val iv = explicitIv ?: sequenceToIv(mediaSeq + idx)
                                     decryptAes128(rawBytes, aesKeyBytes, iv)
                                 } else {
                                     rawBytes
                                 }
-                                segFile.writeBytes(finalBytes)
-                                downloadedBytes.addAndGet(finalBytes.size.toLong())
+                                // Strip fake PNG/JPG/GIF obfuscation header before MPEG-TS 0x47 sync byte
+                                val cleanBytes = if (!isFmp4) stripDisguisedTsHeader(decrypted) else decrypted
+                                segFile.writeBytes(cleanBytes)
+                                downloadedBytes.addAndGet(cleanBytes.size.toLong())
                                 break
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
                                 attempts++
                                 if (attempts >= 3) throw e
-                                delay(500L * attempts)
+                                delay(600L * attempts)
                             }
                         }
                         completedSegs.incrementAndGet()
@@ -593,9 +668,10 @@ class TurboDownloadManager(private val context: Context) {
             segJobs.awaitAll()
 
             FileOutputStream(outFile).use { fos ->
+                if (initBytes != null) fos.write(initBytes)
                 val buf = ByteArray(128 * 1024)
                 for (idx in segments.indices) {
-                    val segFile = File(tempDir, String.format("%06d.ts", idx))
+                    val segFile = File(tempDir, String.format("%06d.seg", idx))
                     if (segFile.exists()) {
                         segFile.inputStream().use { input ->
                             while (true) {
@@ -616,6 +692,7 @@ class TurboDownloadManager(private val context: Context) {
         updateTask(item.id) {
             it.copy(
                 status = DownloadStatus.COMPLETED,
+                localFilePath = outFile.absolutePath,
                 downloadedBytes = finalSize,
                 totalBytes = finalSize,
                 completedSegments = segments.size,
@@ -625,6 +702,21 @@ class TurboDownloadManager(private val context: Context) {
             )
         }
         persistTasks()
+    }
+
+    /**
+     * Streaming hosts frequently disguise .ts HLS segments by prepending a fake PNG/JPG/GIF
+     * header before the MPEG-TS 0x47 sync byte (188-byte packet stride). Strip it cleanly!
+     */
+    internal fun stripDisguisedTsHeader(bytes: ByteArray): ByteArray {
+        if (bytes.size < 376 || bytes[0] == 0x47.toByte()) return bytes
+        val limit = minOf(bytes.size - 189, 512)
+        for (i in 1..limit) {
+            if (bytes[i] == 0x47.toByte() && bytes[i + 188] == 0x47.toByte()) {
+                return bytes.copyOfRange(i, bytes.size)
+            }
+        }
+        return bytes
     }
 
     private fun decryptAes128(data: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
