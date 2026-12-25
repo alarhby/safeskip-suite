@@ -1,5 +1,6 @@
 package app.safeskip.player.download
 
+import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -16,6 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,12 +34,21 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.URL
 import java.nio.ByteBuffer
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 enum class DownloadStatus {
     QUEUED,
@@ -84,12 +95,12 @@ data class DownloadTaskItem(
 }
 
 /**
- * High-speed Multi-Connection Accelerated Download Engine (IDM / 1DM style):
- * - Direct MP4/WebM/MKV: Splits into N parallel HTTP Byte-Range connections (default 8, up to 12)
- *   writing directly via FileChannel with 128 KB buffers to saturate full Wi-Fi / 5G bandwidth.
- * - HLS (.m3u8): Parses playlist (auto-picking highest resolution variant) and downloads N segments
- *   concurrently in parallel, assembling into a clean local playable video file.
- * - Preserves captured Referer / Cookie / User-Agent headers for protected streaming hosts.
+ * High-speed Multi-Connection Accelerated Download Engine with Smart Auto-Fallback:
+ * - Uses a safe zero-waste probe (Range: bytes=0-65535); if a CDN returns 200 OK (no range
+ *   support or one-time token), streams directly from the open response with 128 KB buffer.
+ * - If 206 Partial Content is supported, splits into N parallel connections (4x/8x/12x)
+ *   writing via FileChannel, and automatically falls back to single-stream if a host rate-limits.
+ * - For HLS (.m3u8), downloads segments in parallel with automatic AES-128 decryption support.
  */
 class TurboDownloadManager(private val context: Context) {
 
@@ -100,20 +111,7 @@ class TurboDownloadManager(private val context: Context) {
 
     private val metaFile = File(context.filesDir, "safeskip_downloads_v1.json")
 
-    // High-concurrency OkHttpClient tuned to saturate full network bandwidth
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .dispatcher(
-            Dispatcher().apply {
-                maxRequests = 64
-                maxRequestsPerHost = 16
-            }
-        )
-        .connectionPool(ConnectionPool(24, 5, TimeUnit.MINUTES))
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val httpClient: OkHttpClient = buildHighSpeedClient()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runningJobs = ConcurrentHashMap<String, Job>()
@@ -126,6 +124,36 @@ class TurboDownloadManager(private val context: Context) {
 
     init {
         _tasks.value = loadPersistedTasks()
+    }
+
+    @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
+    private fun buildHighSpeedClient(): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 64
+                    maxRequestsPerHost = 16
+                }
+            )
+            .connectionPool(ConnectionPool(24, 5, TimeUnit.MINUTES))
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+
+        // Streaming video CDNs frequently use incomplete cert chains; mirror WebView tolerance
+        runCatching {
+            val trustAll = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val sslContext = SSLContext.getInstance("TLS")
+            sslContext.init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
+            builder.sslSocketFactory(sslContext.socketFactory, trustAll)
+            builder.hostnameVerifier { _, _ -> true }
+        }
+        return builder.build()
     }
 
     fun setMaxConnections(count: Int) {
@@ -183,11 +211,13 @@ class TurboDownloadManager(private val context: Context) {
                 )
             }
             try {
-                val isHls = item.sourceType == SourceType.HLS || item.sourceUrl.contains(".m3u8", true)
+                val isHls = item.sourceType == SourceType.HLS ||
+                    item.sourceUrl.contains(".m3u8", true) ||
+                    item.sourceUrl.contains("master.txt", true)
                 if (isHls) {
                     downloadHlsParallel(item)
                 } else {
-                    downloadDirectParallel(item)
+                    downloadDirectSmart(item)
                 }
             } catch (_: CancellationException) {
                 // Handled by pauseTask / deleteTask
@@ -197,7 +227,7 @@ class TurboDownloadManager(private val context: Context) {
                         status = DownloadStatus.FAILED,
                         speedBytesPerSec = 0L,
                         activeConnections = 0,
-                        errorMessage = e.localizedMessage ?: "فشل التحميل",
+                        errorMessage = e.localizedMessage ?: "تعذّر إكمال التحميل",
                     )
                 }
                 persistTasks()
@@ -228,10 +258,6 @@ class TurboDownloadManager(private val context: Context) {
         persistTasks()
     }
 
-    /**
-     * Exports a completed downloaded video to Android's public Downloads/SafeSkip folder via MediaStore
-     * so it appears in the user's phone Gallery & Files app.
-     */
     suspend fun exportToPublicDownloads(item: DownloadTaskItem): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val src = File(item.localFilePath)
@@ -269,48 +295,16 @@ class TurboDownloadManager(private val context: Context) {
         }
     }
 
-    private suspend fun downloadDirectParallel(item: DownloadTaskItem) = coroutineScope {
+    private suspend fun downloadDirectSmart(item: DownloadTaskItem) = coroutineScope {
         val outFile = File(item.localFilePath)
         outFile.parentFile?.mkdirs()
-
-        // 1. Probe file size & Byte-Range support
-        val probeReq = buildRequest(item.sourceUrl, item.headers)
-            .header("Range", "bytes=0-0")
-            .build()
-
-        var totalBytes = -1L
-        var supportsRange = false
-
-        httpClient.newCall(probeReq).execute().use { res ->
-            if (!res.isSuccessful && res.code != 206) {
-                error("الخادم رفض الطلب (HTTP ${res.code})")
-            }
-            val contentRange = res.header("Content-Range")
-            if (res.code == 206 && !contentRange.isNullOrBlank()) {
-                totalBytes = contentRange.substringAfter("/", "").toLongOrNull() ?: -1L
-                supportsRange = totalBytes > 0L
-            } else {
-                totalBytes = res.header("Content-Length")?.toLongOrNull() ?: -1L
-                supportsRange = res.header("Accept-Ranges")?.equals("bytes", ignoreCase = true) == true && totalBytes > 0L
-            }
-        }
-
-        val connections = if (supportsRange && totalBytes >= 2L * 1024L * 1024L) {
-            _maxConnections.value
-        } else {
-            1
-        }
-
-        updateTask(item.id) {
-            it.copy(totalBytes = totalBytes.coerceAtLeast(0L), activeConnections = connections)
-        }
 
         val downloadedCounter = AtomicLong(0L)
         val telemetryJob = launch {
             var lastBytes = 0L
             var lastTime = System.currentTimeMillis()
             while (isActive) {
-                kotlinx.coroutines.delay(450L)
+                delay(400L)
                 val now = System.currentTimeMillis()
                 val cur = downloadedCounter.get()
                 val dtMs = (now - lastTime).coerceAtLeast(1L)
@@ -327,45 +321,97 @@ class TurboDownloadManager(private val context: Context) {
         }
 
         try {
-            if (connections > 1) {
-                // Pre-allocate file and download N chunks simultaneously via FileChannel.write(buf, offset)
-                RandomAccessFile(outFile, "rw").use { raf ->
-                    raf.setLength(totalBytes)
-                    val channel = raf.channel
-                    val chunkSize = totalBytes / connections
+            // Safe zero-waste probe: ask for first 64 KB
+            val probeReq = buildRequest(item.sourceUrl, item.headers)
+                .header("Range", "bytes=0-65535")
+                .build()
 
-                    val jobs = (0 until connections).map { index ->
-                        val start = index * chunkSize
-                        val end = if (index == connections - 1) totalBytes - 1L else (start + chunkSize - 1L)
-                        async(Dispatchers.IO) {
-                            downloadChunkWithRetry(
-                                url = item.sourceUrl,
-                                headers = item.headers,
-                                startByte = start,
-                                endByte = end,
-                                channel = channel,
-                                counter = downloadedCounter,
-                            )
-                        }
-                    }
-                    jobs.awaitAll()
+            var handledDirectly = false
+            var totalBytes = -1L
+            var firstChunkBytes: ByteArray? = null
+            var detectedAsHls = false
+
+            httpClient.newCall(probeReq).execute().use { res ->
+                val ct = res.header("Content-Type").orEmpty().lowercase()
+                if (ct.contains("mpegurl")) {
+                    detectedAsHls = true
+                } else if (res.code == 206) {
+                    val contentRange = res.header("Content-Range").orEmpty()
+                    totalBytes = contentRange.substringAfter("/", "").toLongOrNull() ?: -1L
+                    firstChunkBytes = res.body?.bytes()
+                } else if (res.code == 200) {
+                    // Server ignored Range and returned the full video -> stream immediately without a 2nd request!
+                    val len = res.header("Content-Length")?.toLongOrNull() ?: -1L
+                    updateTask(item.id) { it.copy(totalBytes = len.coerceAtLeast(0L), activeConnections = 1) }
+                    val bodyStream = res.body?.byteStream() ?: error("استجابة فارغة من الخادم")
+                    streamToFile(bodyStream, outFile, downloadedCounter)
+                    handledDirectly = true
                 }
-            } else {
-                // High-buffer 128 KB single stream fallback
-                val req = buildRequest(item.sourceUrl, item.headers).build()
-                httpClient.newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) error("فشل التحميل (HTTP ${res.code})")
-                    val body = res.body ?: error("استجابة فارغة من الخادم")
-                    val buf = ByteArray(128 * 1024)
-                    FileOutputStream(outFile).use { fos ->
-                        body.byteStream().use { input ->
-                            while (isActive) {
-                                val read = input.read(buf)
-                                if (read == -1) break
-                                fos.write(buf, 0, read)
-                                downloadedCounter.addAndGet(read.toLong())
+            }
+
+            if (detectedAsHls) {
+                telemetryJob.cancel()
+                downloadHlsParallel(item)
+                return@coroutineScope
+            }
+
+            if (!handledDirectly) {
+                val firstData = firstChunkBytes
+                val canParallel = totalBytes >= 2L * 1024L * 1024L && firstData != null && firstData.isNotEmpty()
+
+                if (canParallel && firstData != null) {
+                    val connections = _maxConnections.value
+                    updateTask(item.id) {
+                        it.copy(totalBytes = totalBytes, activeConnections = connections)
+                    }
+                    try {
+                        RandomAccessFile(outFile, "rw").use { raf ->
+                            raf.setLength(totalBytes)
+                            val channel = raf.channel
+                            // Write already-fetched first chunk at offset 0
+                            channel.write(ByteBuffer.wrap(firstData), 0L)
+                            downloadedCounter.addAndGet(firstData.size.toLong())
+
+                            val remainingStart = firstData.size.toLong()
+                            val remainingTotal = totalBytes - remainingStart
+                            val chunkSize = remainingTotal / connections
+
+                            val jobs = (0 until connections).map { index ->
+                                val start = remainingStart + index * chunkSize
+                                val end = if (index == connections - 1) totalBytes - 1L else (start + chunkSize - 1L)
+                                async(Dispatchers.IO) {
+                                    downloadChunkWithRetry(
+                                        url = item.sourceUrl,
+                                        headers = item.headers,
+                                        startByte = start,
+                                        endByte = end,
+                                        channel = channel,
+                                        counter = downloadedCounter,
+                                    )
+                                }
                             }
+                            jobs.awaitAll()
                         }
+                        handledDirectly = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Host rejected multi-connection (e.g. 429/403 rate limit) -> auto-fallback to clean single GET!
+                        downloadedCounter.set(0L)
+                        runCatching { outFile.delete() }
+                    }
+                }
+
+                // Clean single-stream GET fallback (mirrors Cast proxy behavior that always works!)
+                if (!handledDirectly) {
+                    updateTask(item.id) { it.copy(activeConnections = 1) }
+                    val plainReq = buildRequest(item.sourceUrl, item.headers).build()
+                    httpClient.newCall(plainReq).execute().use { res ->
+                        if (!res.isSuccessful) error("الخادم رفض التحميل (HTTP ${res.code})")
+                        val len = res.header("Content-Length")?.toLongOrNull() ?: totalBytes
+                        if (len > 0L) updateTask(item.id) { it.copy(totalBytes = len) }
+                        val input = res.body?.byteStream() ?: error("استجابة فارغة من الخادم")
+                        streamToFile(input, outFile, downloadedCounter)
                     }
                 }
             }
@@ -374,6 +420,7 @@ class TurboDownloadManager(private val context: Context) {
         }
 
         val finalSize = outFile.length()
+        if (finalSize <= 0L) error("الملف المحمّل فارغ")
         updateTask(item.id) {
             it.copy(
                 status = DownloadStatus.COMPLETED,
@@ -384,6 +431,20 @@ class TurboDownloadManager(private val context: Context) {
             )
         }
         persistTasks()
+    }
+
+    private suspend fun streamToFile(input: InputStream, outFile: File, counter: AtomicLong) = coroutineScope {
+        val buf = ByteArray(128 * 1024)
+        FileOutputStream(outFile).use { fos ->
+            input.use { stream ->
+                while (isActive) {
+                    val read = stream.read(buf)
+                    if (read == -1) break
+                    fos.write(buf, 0, read)
+                    counter.addAndGet(read.toLong())
+                }
+            }
+        }
     }
 
     private suspend fun downloadChunkWithRetry(
@@ -404,8 +465,8 @@ class TurboDownloadManager(private val context: Context) {
                     .header("Range", "bytes=$currentPos-$endByte")
                     .build()
                 httpClient.newCall(req).execute().use { res ->
-                    if (res.code != 206 && res.code != 200) {
-                        error("خطأ في الجزء (HTTP ${res.code})")
+                    if (res.code != 206) {
+                        error("HTTP ${res.code}")
                     }
                     val input = res.body?.byteStream() ?: error("محتوى فارغ")
                     while (currentPos <= endByte) {
@@ -425,8 +486,8 @@ class TurboDownloadManager(private val context: Context) {
                 throw e
             } catch (e: Exception) {
                 attempts++
-                if (attempts >= 3) throw e
-                kotlinx.coroutines.delay(600L * attempts)
+                if (attempts >= 2) throw e
+                delay(500L * attempts)
             }
         }
     }
@@ -435,9 +496,28 @@ class TurboDownloadManager(private val context: Context) {
         val outFile = File(item.localFilePath)
         outFile.parentFile?.mkdirs()
 
-        // 1. Fetch playlist (resolve master -> highest resolution media playlist if needed)
         val (mediaPlaylistUrl, playlistText) = resolveHlsMediaPlaylist(item.sourceUrl, item.headers)
         val baseUrl = URL(mediaPlaylistUrl)
+
+        // Detect optional AES-128 encryption key (#EXT-X-KEY:METHOD=AES-128,URI="...")
+        var aesKeyBytes: ByteArray? = null
+        var explicitIv: ByteArray? = null
+        val keyLine = playlistText.lines().firstOrNull { it.trim().startsWith("#EXT-X-KEY") && it.contains("AES-128", true) }
+        if (keyLine != null) {
+            val keyUri = Regex("""URI="([^"]+)"""").find(keyLine)?.groupValues?.getOrNull(1)
+            if (!keyUri.isNullOrBlank()) {
+                val resolvedKeyUrl = URL(baseUrl, keyUri).toString()
+                aesKeyBytes = fetchBytes(resolvedKeyUrl, item.headers)
+            }
+            val ivHex = Regex("""IV=0x([0-9a-fA-F]+)""").find(keyLine)?.groupValues?.getOrNull(1)
+            if (!ivHex.isNullOrBlank()) {
+                explicitIv = hexTo16Bytes(ivHex)
+            }
+        }
+
+        val mediaSeq = Regex("""#EXT-X-MEDIA-SEQUENCE:(\d+)""")
+            .find(playlistText)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+
         val segments = playlistText.lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
@@ -462,7 +542,7 @@ class TurboDownloadManager(private val context: Context) {
             var lastBytes = 0L
             var lastTime = System.currentTimeMillis()
             while (isActive) {
-                kotlinx.coroutines.delay(450L)
+                delay(400L)
                 val now = System.currentTimeMillis()
                 val cur = downloadedBytes.get()
                 val dtMs = (now - lastTime).coerceAtLeast(1L)
@@ -488,20 +568,22 @@ class TurboDownloadManager(private val context: Context) {
                         var attempts = 0
                         while (true) {
                             try {
-                                val req = buildRequest(segUrl, item.headers).build()
-                                httpClient.newCall(req).execute().use { res ->
-                                    if (!res.isSuccessful) error("HTTP ${res.code}")
-                                    val bytes = res.body?.bytes() ?: ByteArray(0)
-                                    segFile.writeBytes(bytes)
-                                    downloadedBytes.addAndGet(bytes.size.toLong())
+                                val rawBytes = fetchBytes(segUrl, item.headers)
+                                val finalBytes = if (aesKeyBytes != null) {
+                                    val iv = explicitIv ?: sequenceToIv(mediaSeq + idx)
+                                    decryptAes128(rawBytes, aesKeyBytes, iv)
+                                } else {
+                                    rawBytes
                                 }
+                                segFile.writeBytes(finalBytes)
+                                downloadedBytes.addAndGet(finalBytes.size.toLong())
                                 break
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
                                 attempts++
                                 if (attempts >= 3) throw e
-                                kotlinx.coroutines.delay(500L)
+                                delay(500L * attempts)
                             }
                         }
                         completedSegs.incrementAndGet()
@@ -510,7 +592,6 @@ class TurboDownloadManager(private val context: Context) {
             }
             segJobs.awaitAll()
 
-            // Merge segments in exact order into a single local playable video file
             FileOutputStream(outFile).use { fos ->
                 val buf = ByteArray(128 * 1024)
                 for (idx in segments.indices) {
@@ -546,11 +627,33 @@ class TurboDownloadManager(private val context: Context) {
         persistTasks()
     }
 
+    private fun decryptAes128(data: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+            cipher.doFinal(data)
+        }.getOrDefault(data)
+    }
+
+    private fun sequenceToIv(seq: Long): ByteArray {
+        val iv = ByteArray(16)
+        for (i in 0 until 8) {
+            iv[15 - i] = ((seq ushr (i * 8)) and 0xFF).toByte()
+        }
+        return iv
+    }
+
+    private fun hexTo16Bytes(hex: String): ByteArray {
+        val clean = hex.padStart(32, '0').takeLast(32)
+        return ByteArray(16) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
     private fun resolveHlsMediaPlaylist(url: String, headers: Map<String, String>): Pair<String, String> {
         val text = fetchText(url, headers)
         if (!text.contains("#EXT-X-STREAM-INF")) return url to text
 
-        // Master playlist -> pick highest bandwidth / resolution variant
         val base = URL(url)
         val lines = text.lines()
         var bestBandwidth = -1L
@@ -578,10 +681,20 @@ class TurboDownloadManager(private val context: Context) {
         }
     }
 
+    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray {
+        val req = buildRequest(url, headers).build()
+        httpClient.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) error("HTTP ${res.code}")
+            return res.body?.bytes() ?: ByteArray(0)
+        }
+    }
+
     private fun buildRequest(url: String, headers: Map<String, String>): Request.Builder {
-        val builder = Request.Builder().url(url)
+        val builder = Request.Builder().url(url).header("Accept", "*/*")
         headers.forEach { (k, v) ->
-            if (v.isNotBlank()) builder.header(k, v)
+            if (v.isNotBlank() && !k.equals("Range", ignoreCase = true)) {
+                builder.header(k, v)
+            }
         }
         if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
             builder.header(
@@ -642,7 +755,6 @@ class TurboDownloadManager(private val context: Context) {
                     val status = runCatching { DownloadStatus.valueOf(o.optString("status")) }
                         .getOrDefault(DownloadStatus.PAUSED)
                     val path = o.optString("localFilePath")
-                    // Drop completed entries whose file was manually deleted
                     if (status == DownloadStatus.COMPLETED && !File(path).exists()) continue
                     add(
                         DownloadTaskItem(

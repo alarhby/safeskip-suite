@@ -23,6 +23,10 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,6 +35,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -78,6 +83,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
@@ -99,6 +105,7 @@ import app.safeskip.player.model.formatTimecodeMs
 import com.google.android.gms.cast.framework.CastButtonFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -470,6 +477,26 @@ fun WebBrowserScreen(
     var addressInput by remember(activeTab.id) { mutableStateOf(activeTab.url) }
     LaunchedEffect(activeTab.url) {
         addressInput = activeTab.url
+    }
+
+    // Dynamic non-blocking Download Started animation state
+    var downloadAnimTrigger by remember { mutableIntStateOf(0) }
+    val downloadAnimScale = remember { Animatable(0.3f) }
+    val downloadAnimAlpha = remember { Animatable(0f) }
+
+    LaunchedEffect(downloadAnimTrigger) {
+        if (downloadAnimTrigger > 0) {
+            downloadAnimScale.snapTo(0.25f)
+            downloadAnimAlpha.snapTo(0f)
+            launch { downloadAnimAlpha.animateTo(1f, tween(180)) }
+            downloadAnimScale.animateTo(
+                targetValue = 1.18f,
+                animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+            )
+            delay(750L)
+            launch { downloadAnimScale.animateTo(1.55f, tween(340)) }
+            downloadAnimAlpha.animateTo(0f, tween(340))
+        }
     }
 
     // Horizontal swipe navigation HUD indicator
@@ -941,13 +968,24 @@ fun WebBrowserScreen(
                         )
                     }
 
-                    // Overflow Pro Menu (Bookmarks, History, Desktop Mode, Find in Page, AdBlock, Share)
+                    // Overflow Pro Menu (Bookmarks, History, Downloads, Desktop Mode, Find in Page, AdBlock, Share)
                     Box {
                         IconButton(
                             onClick = { showOverflowMenu = true },
                             modifier = Modifier.size(32.dp),
                         ) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "المزيد", modifier = Modifier.size(20.dp))
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "المزيد", modifier = Modifier.size(20.dp))
+                                if (activeDownloadsCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(SafeSkipTeal),
+                                    )
+                                }
+                            }
                         }
 
                         DropdownMenu(
@@ -1259,6 +1297,50 @@ fun WebBrowserScreen(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
                                 color = if (swipeProgress >= 0.95f) Color(0xFF111317) else Color.White,
+                            )
+                        }
+                    }
+                }
+
+                // Dynamic non-blocking Download Started Icon Overlay (scales up & fades out cleanly)
+                if (downloadAnimAlpha.value > 0.01f) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .graphicsLayer {
+                                scaleX = downloadAnimScale.value
+                                scaleY = downloadAnimScale.value
+                                alpha = downloadAnimAlpha.value
+                            },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(76.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xEE14171D))
+                                .border(2.5.dp, SafeSkipAmber, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = null,
+                                tint = SafeSkipAmber,
+                                modifier = Modifier.size(38.dp),
+                            )
+                        }
+                        Surface(
+                            color = Color(0xEE14171D),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.border(1.dp, SafeSkipTeal.copy(alpha = 0.6f), RoundedCornerShape(50)),
+                        ) {
+                            Text(
+                                text = "بدأ التحميل السريع ⚡",
+                                color = SafeSkipTeal,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
                             )
                         }
                     }
@@ -1582,6 +1664,7 @@ fun WebBrowserScreen(
                             onDownload = {
                                 onDownloadVideo(vid)
                                 showDetectedSheet = false
+                                downloadAnimTrigger++
                                 statusMessage = "بدأ التحميل السريع! افتح «التحميلات» من قائمة ⋮ لمتابعة السرعة والتقدم"
                             },
                             onOpenStudio = {
