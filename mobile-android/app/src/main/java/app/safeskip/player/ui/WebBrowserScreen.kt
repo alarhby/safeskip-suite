@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
@@ -86,6 +87,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -907,17 +912,17 @@ fun WebBrowserScreen(
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(42.dp)
-                            .clip(RoundedCornerShape(21.dp))
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(22.dp))
                             .background(if (activeTab.isIncognito) Color(0xFF231F2D) else SafeSkipBg)
                             .border(
                                 1.dp,
-                                if (activeTab.isIncognito) SafeSkipAmber.copy(alpha = 0.5f) else Color(0x22FFFFFF),
-                                RoundedCornerShape(21.dp),
+                                if (activeTab.isIncognito) SafeSkipAmber.copy(alpha = 0.55f) else Color(0x28FFFFFF),
+                                RoundedCornerShape(22.dp),
                             )
-                            .padding(horizontal = 10.dp),
+                            .padding(start = 12.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Icon(
                             imageVector = when {
@@ -925,18 +930,27 @@ fun WebBrowserScreen(
                                 activeTab.url.startsWith("https://") -> Icons.Default.Lock
                                 else -> Icons.Default.Public
                             },
-                            contentDescription = null,
+                            contentDescription = when {
+                                activeTab.isIncognito -> "تصفح متخفي"
+                                activeTab.url.startsWith("https://") -> "اتصال آمن"
+                                else -> "اتصال غير مشفر"
+                            },
                             tint = when {
                                 activeTab.isIncognito -> SafeSkipAmber
                                 activeTab.url.startsWith("https://") -> SafeSkipTeal
                                 else -> SafeSkipTextSecondary
                             },
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(16.dp),
                         )
 
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = "شريط العنوان والبحث" },
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
                             if (addressInput.isEmpty()) {
-                                Text("ابحث أو أدخل رابط موقع...", fontSize = 12.sp, color = SafeSkipTextSecondary)
+                                Text("ابحث أو أدخل رابط موقع...", fontSize = 13.sp, color = SafeSkipTextSecondary)
                             }
                             BasicTextField(
                                 value = addressInput,
@@ -944,7 +958,7 @@ fun WebBrowserScreen(
                                 singleLine = true,
                                 textStyle = TextStyle(
                                     color = SafeSkipTextPrimary,
-                                    fontSize = 13.sp,
+                                    fontSize = 13.5.sp,
                                 ),
                                 cursorBrush = SolidColor(SafeSkipAmber),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
@@ -954,63 +968,80 @@ fun WebBrowserScreen(
                         }
 
                         if (addressInput.isNotEmpty() && addressInput != activeTab.url) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "مسح",
-                                tint = SafeSkipTextSecondary,
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clickable { addressInput = "" },
-                            )
+                            IconButton(
+                                onClick = { addressInput = "" },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "مسح العنوان",
+                                    tint = SafeSkipTextSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         } else {
                             // 1-Tap Star Bookmark Toggle
-                            Icon(
-                                imageVector = if (isCurrentBookmarked) Icons.Default.Star else Icons.Default.StarBorder,
-                                contentDescription = "إضافة للمفضلة",
-                                tint = if (isCurrentBookmarked) SafeSkipAmber else SafeSkipTextSecondary,
-                                modifier = Modifier
-                                    .size(19.dp)
-                                    .clickable {
-                                        val (updated, added) = browserRepo.toggleBookmark(bookmarks, activeTab.title, activeTab.url)
-                                        bookmarks = updated
-                                        statusMessage = if (added) "تمت الإضافة إلى المفضلة ★" else "تمت الإزالة من المفضلة"
-                                    },
-                            )
+                            IconButton(
+                                onClick = {
+                                    val (updated, added) = browserRepo.toggleBookmark(bookmarks, activeTab.title, activeTab.url)
+                                    bookmarks = updated
+                                    statusMessage = if (added) "تمت الإضافة إلى المفضلة ★" else "تمت الإزالة من المفضلة"
+                                },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isCurrentBookmarked) Icons.Default.Star else Icons.Default.StarBorder,
+                                    contentDescription = if (isCurrentBookmarked) "إزالة من المفضلة" else "إضافة للمفضلة",
+                                    tint = if (isCurrentBookmarked) SafeSkipAmber else SafeSkipTextSecondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                             // Reload / Stop
-                            Icon(
-                                imageVector = if (activeTab.progress in 1..99) Icons.Default.Close else Icons.Default.Refresh,
-                                contentDescription = "تحديث",
-                                tint = SafeSkipTextPrimary,
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .clickable {
-                                        if (activeTab.progress in 1..99) {
-                                            activeTab.webView?.stopLoading()
-                                        } else {
-                                            activeTab.clearDetected()
-                                            activeTab.webView?.reload()
-                                        }
-                                    },
-                            )
+                            IconButton(
+                                onClick = {
+                                    if (activeTab.progress in 1..99) {
+                                        activeTab.webView?.stopLoading()
+                                    } else {
+                                        activeTab.clearDetected()
+                                        activeTab.webView?.reload()
+                                    }
+                                },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (activeTab.progress in 1..99) Icons.Default.Close else Icons.Default.Refresh,
+                                    contentDescription = if (activeTab.progress in 1..99) "إيقاف التحميل" else "تحديث الصفحة",
+                                    tint = SafeSkipTextPrimary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                     }
 
                     // Multi-Tab Counter Badge Button [ 1 ]
                     Box(
                         modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .border(1.8.dp, SafeSkipTextPrimary, RoundedCornerShape(8.dp))
-                            .clickable { showTabsSheet = true },
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button) { showTabsSheet = true }
+                            .semantics { contentDescription = "التبويبات المفتوحة: ${tabs.size}" },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "${tabs.size}",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            color = SafeSkipTextPrimary,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .border(1.8.dp, SafeSkipTextPrimary, RoundedCornerShape(7.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "${tabs.size}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = SafeSkipTextPrimary,
+                            )
+                        }
                     }
 
                     // Google Cast button
@@ -1026,7 +1057,7 @@ fun WebBrowserScreen(
                                     castButtonRef = this
                                 }
                             },
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(38.dp),
                         )
                     }
 
@@ -1034,10 +1065,10 @@ fun WebBrowserScreen(
                     Box {
                         IconButton(
                             onClick = { showOverflowMenu = true },
-                            modifier = Modifier.size(32.dp),
+                            modifier = Modifier.size(38.dp),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.MoreVert, contentDescription = "المزيد", modifier = Modifier.size(20.dp))
+                                Icon(Icons.Default.MoreVert, contentDescription = "قائمة المتصفح", modifier = Modifier.size(22.dp))
                                 if (activeDownloadsCount > 0) {
                                     Box(
                                         modifier = Modifier
@@ -1261,18 +1292,48 @@ fun WebBrowserScreen(
         },
         floatingActionButton = {
             if (activeTab.detectedVideos.isNotEmpty()) {
-                ExtendedFloatingActionButton(
-                    onClick = { showDetectedSheet = true },
-                    containerColor = SafeSkipAmber,
-                    contentColor = Color(0xFF111317),
-                    icon = { Icon(Icons.Default.VideoFile, contentDescription = null) },
-                    text = {
-                        Text(
-                            text = "تم التقاط ${activeTab.detectedVideos.size} فيديو",
-                            fontWeight = FontWeight.Bold,
+                val videoCount = activeTab.detectedVideos.size
+                Box(
+                    modifier = Modifier.padding(bottom = 54.dp),
+                    contentAlignment = Alignment.TopEnd,
+                ) {
+                    FloatingActionButton(
+                        onClick = { showDetectedSheet = true },
+                        containerColor = SafeSkipAmber,
+                        contentColor = Color(0xFF111317),
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .semantics {
+                                contentDescription = "تم التقاط $videoCount فيديو، اضغط لعرض القائمة"
+                            },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VideoFile,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp),
                         )
-                    },
-                )
+                    }
+                    // Compact numeric count badge
+                    Box(
+                        modifier = Modifier
+                            .offset(x = 4.dp, y = (-4).dp)
+                            .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF111317))
+                            .border(1.5.dp, SafeSkipAmber, CircleShape)
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "$videoCount",
+                            color = SafeSkipAmber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
             }
         },
     ) { padding ->
@@ -1478,6 +1539,145 @@ fun WebBrowserScreen(
                         statusMessage = "تم إنهاء البث على التلفاز"
                     },
                 )
+            }
+
+            // Ergonomic One-Handed Bottom Browser Toolbar (Accessible 48dp touch targets)
+            HorizontalDivider(thickness = 0.7.dp, color = Color(0x1FFFFFFF))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .background(SafeSkipSurface)
+                    .padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Back
+                IconButton(
+                    onClick = {
+                        if (activeTab.canGoBack) {
+                            activeTab.clearDetected()
+                            activeTab.webView?.goBack()
+                        }
+                    },
+                    enabled = activeTab.canGoBack,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "رجوع للصفحة السابقة",
+                        tint = if (activeTab.canGoBack) SafeSkipTextPrimary else SafeSkipTextSecondary.copy(alpha = 0.38f),
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
+                // Forward
+                IconButton(
+                    onClick = {
+                        if (activeTab.canGoForward) {
+                            activeTab.clearDetected()
+                            activeTab.webView?.goForward()
+                        }
+                    },
+                    enabled = activeTab.canGoForward,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = "تقدم للصفحة التالية",
+                        tint = if (activeTab.canGoForward) SafeSkipTextPrimary else SafeSkipTextSecondary.copy(alpha = 0.38f),
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
+                // Home
+                IconButton(
+                    onClick = { navigateActiveTab("https://www.google.com") },
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Home,
+                        contentDescription = "الصفحة الرئيسية",
+                        tint = SafeSkipTextPrimary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
+                // Bookmarks & History
+                IconButton(
+                    onClick = {
+                        bookmarksTabIndex = 0
+                        showBookmarksSheet = true
+                    },
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bookmark,
+                        contentDescription = "المفضلة والسجل",
+                        tint = SafeSkipAmber,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+
+                // Tabs Switcher [N]
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button) { showTabsSheet = true }
+                        .semantics { contentDescription = "إدارة التبويبات: ${tabs.size} مفتوحة" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(1.8.dp, SafeSkipTextPrimary, RoundedCornerShape(6.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "${tabs.size}",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = SafeSkipTextPrimary,
+                        )
+                    }
+                }
+
+                // Turbo Downloads (1-tap access with live active badge)
+                IconButton(
+                    onClick = onOpenDownloads,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = if (activeDownloadsCount > 0) "التحميلات ($activeDownloadsCount نشط)" else "التحميلات",
+                            tint = if (activeDownloadsCount > 0) SafeSkipTeal else SafeSkipTextPrimary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        if (activeDownloadsCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 5.dp, y = (-4).dp)
+                                    .defaultMinSize(minWidth = 16.dp, minHeight = 16.dp)
+                                    .clip(CircleShape)
+                                    .background(SafeSkipTeal)
+                                    .padding(horizontal = 3.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "$activeDownloadsCount",
+                                    color = Color(0xFF0E1116),
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

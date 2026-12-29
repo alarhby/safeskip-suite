@@ -120,7 +120,7 @@ class TurboDownloadManager(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runningJobs = ConcurrentHashMap<String, Job>()
 
-    private val _maxConnections = MutableStateFlow(8)
+    private val _maxConnections = MutableStateFlow(12)
     val maxConnections: StateFlow<Int> = _maxConnections.asStateFlow()
 
     private val _tasks = MutableStateFlow<List<DownloadTaskItem>>(emptyList())
