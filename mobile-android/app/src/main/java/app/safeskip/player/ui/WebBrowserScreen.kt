@@ -82,6 +82,7 @@ import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -91,10 +92,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -477,9 +480,13 @@ fun WebBrowserScreen(
     var activeTabId by remember { mutableStateOf("tab_initial") }
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
 
-    var addressInput by remember(activeTab.id) { mutableStateOf(activeTab.url) }
+    var addressInput by remember(activeTab.id) { mutableStateOf(TextFieldValue(activeTab.url)) }
+    var isAddressFocused by remember { mutableStateOf(false) }
+    var pendingSelectAll by remember { mutableStateOf(false) }
     LaunchedEffect(activeTab.url) {
-        addressInput = activeTab.url
+        if (!isAddressFocused) {
+            addressInput = TextFieldValue(activeTab.url)
+        }
     }
 
     // Dynamic non-blocking Download Started animation state
@@ -835,7 +842,7 @@ fun WebBrowserScreen(
         }
         activeTab.clearDetected()
         activeTab.url = target
-        addressInput = target
+        addressInput = TextFieldValue(target)
         if (app.safeskip.player.mega.MegaNzResolver.isMegaFileUrl(target)) {
             inspectCandidateUrl(activeTab, target, emptyMap())
         }
@@ -949,12 +956,22 @@ fun WebBrowserScreen(
                                 .semantics { contentDescription = "شريط العنوان والبحث" },
                             contentAlignment = Alignment.CenterStart,
                         ) {
-                            if (addressInput.isEmpty()) {
+                            if (addressInput.text.isEmpty()) {
                                 Text("ابحث أو أدخل رابط موقع...", fontSize = 13.sp, color = SafeSkipTextSecondary)
                             }
                             BasicTextField(
                                 value = addressInput,
-                                onValueChange = { addressInput = it },
+                                onValueChange = { newValue ->
+                                    if (pendingSelectAll && newValue.text == addressInput.text) {
+                                        pendingSelectAll = false
+                                        addressInput = newValue.copy(
+                                            selection = TextRange(0, newValue.text.length),
+                                        )
+                                    } else {
+                                        pendingSelectAll = false
+                                        addressInput = newValue
+                                    }
+                                },
                                 singleLine = true,
                                 textStyle = TextStyle(
                                     color = SafeSkipTextPrimary,
@@ -962,14 +979,27 @@ fun WebBrowserScreen(
                                 ),
                                 cursorBrush = SolidColor(SafeSkipAmber),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                                keyboardActions = KeyboardActions(onGo = { navigateActiveTab(addressInput) }),
-                                modifier = Modifier.fillMaxWidth(),
+                                keyboardActions = KeyboardActions(onGo = { navigateActiveTab(addressInput.text) }),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { focusState ->
+                                        val wasFocused = isAddressFocused
+                                        isAddressFocused = focusState.isFocused
+                                        if (focusState.isFocused && !wasFocused) {
+                                            pendingSelectAll = true
+                                            addressInput = addressInput.copy(
+                                                selection = TextRange(0, addressInput.text.length),
+                                            )
+                                        } else if (!focusState.isFocused) {
+                                            pendingSelectAll = false
+                                        }
+                                    },
                             )
                         }
 
-                        if (addressInput.isNotEmpty() && addressInput != activeTab.url) {
+                        if (addressInput.text.isNotEmpty() && (isAddressFocused || addressInput.text != activeTab.url)) {
                             IconButton(
-                                onClick = { addressInput = "" },
+                                onClick = { addressInput = TextFieldValue("") },
                                 modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
@@ -1015,32 +1045,6 @@ fun WebBrowserScreen(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
-                        }
-                    }
-
-                    // Multi-Tab Counter Badge Button [ 1 ]
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button) { showTabsSheet = true }
-                            .semantics { contentDescription = "التبويبات المفتوحة: ${tabs.size}" },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(RoundedCornerShape(7.dp))
-                                .border(1.8.dp, SafeSkipTextPrimary, RoundedCornerShape(7.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "${tabs.size}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                color = SafeSkipTextPrimary,
-                            )
                         }
                     }
 
@@ -1199,40 +1203,6 @@ fun WebBrowserScreen(
                                     statusMessage = "تم مسح الكاش والكوكيز"
                                 },
                             )
-                        }
-                    }
-                }
-
-                // Quick Bookmarks Strip (1-tap access to favorite sites)
-                if (bookmarks.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        bookmarks.take(10).forEach { bm ->
-                            Surface(
-                                color = SafeSkipElevated,
-                                shape = RoundedCornerShape(50),
-                                modifier = Modifier.clickable { navigateActiveTab(bm.url) },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(Icons.Default.Star, null, tint = SafeSkipAmber, modifier = Modifier.size(12.dp))
-                                    Text(
-                                        text = bm.title,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = SafeSkipTextPrimary,
-                                    )
-                                }
-                            }
                         }
                     }
                 }
