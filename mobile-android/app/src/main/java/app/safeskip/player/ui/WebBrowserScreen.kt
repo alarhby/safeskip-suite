@@ -593,6 +593,24 @@ fun WebBrowserScreen(
         requestHeaders: Map<String, String>,
         fallbackTitle: String = "",
     ) {
+        // Native MEGA.nz public file detection (resolves real filename & exact size via MEGA API)
+        if (app.safeskip.player.mega.MegaNzResolver.isMegaFileUrl(rawUrl)) {
+            if (!tab.probedUrls.add(rawUrl)) return
+            probeScope.launch {
+                val mega = app.safeskip.player.mega.MegaNzResolver.resolve(rawUrl) ?: return@launch
+                addOrUpdateDetected(
+                    tab = tab,
+                    rawUrl = rawUrl,
+                    type = SourceType.MP4,
+                    headers = emptyMap(),
+                    fallbackTitle = mega.fileName.substringBeforeLast('.').ifBlank { mega.fileName },
+                    quality = "MEGA",
+                    sizeBytes = mega.fileSize,
+                )
+            }
+            return
+        }
+
         val directType = MediaSnifferRules.detectVideoTypeByUrl(rawUrl)
         val shouldProbe = directType != null || MediaSnifferRules.shouldProbeAsPotentialVideo(rawUrl, requestHeaders)
         if (!shouldProbe) return
@@ -712,6 +730,9 @@ fun WebBrowserScreen(
                             if (!tab.isIncognito) {
                                 browserRepo.saveLastUrl(url)
                             }
+                            if (app.safeskip.player.mega.MegaNzResolver.isMegaFileUrl(url)) {
+                                inspectCandidateUrl(tab, url, emptyMap())
+                            }
                         }
                         if (adBlockerEnabled) {
                             view?.evaluateJavascript(app.safeskip.player.browser.AdBlockerShield.STRICT_AD_SHIELD_JS, null)
@@ -810,6 +831,9 @@ fun WebBrowserScreen(
         activeTab.clearDetected()
         activeTab.url = target
         addressInput = target
+        if (app.safeskip.player.mega.MegaNzResolver.isMegaFileUrl(target)) {
+            inspectCandidateUrl(activeTab, target, emptyMap())
+        }
         activeTab.webView?.loadUrl(target)
         if (!activeTab.isIncognito) browserRepo.saveLastUrl(target)
         focusManager.clearFocus()

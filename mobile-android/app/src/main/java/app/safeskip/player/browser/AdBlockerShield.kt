@@ -52,7 +52,7 @@ object AdBlockerShield {
 
     private val safeCrossOriginHosts = listOf(
         "google.com", "youtube.com", "youtu.be", "vimeo.com", "dailymotion.com",
-        "drive.google.com", "dropbox.com", "github.com", "wikipedia.org",
+        "drive.google.com", "dropbox.com", "mega.nz", "mega.co.nz", "github.com", "wikipedia.org",
         "mp4upload.com", "doodstream.com", "dood.", "uqload.", "voe.sx",
         "streamruby.", "megamax.", "videa.hu", "vk.com", "ok.ru",
         "filemoon.", "streamwish.", "vidmoly.", "mixdrop.", "upstream.",

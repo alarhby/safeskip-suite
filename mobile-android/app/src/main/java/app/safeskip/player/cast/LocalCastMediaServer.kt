@@ -58,8 +58,11 @@ class LocalCastMediaServer(private val context: Context) {
     @Volatile
     private var currentBaseHostPort: String = ""
 
-    private fun ensureStarted(): String? {
-        val ip = findLocalWifiIpv4() ?: return null
+    @Volatile
+    private var currentMegaFile: app.safeskip.player.mega.MegaResolvedFile? = null
+
+    private fun ensureStarted(loopbackOnly: Boolean = false): String? {
+        val ip = if (loopbackOnly) "127.0.0.1" else (findLocalWifiIpv4() ?: return null)
         if (serverSocket == null || serverSocket?.isClosed == true) {
             val socket = ServerSocket(0)
             socket.reuseAddress = true
@@ -74,8 +77,9 @@ class LocalCastMediaServer(private val context: Context) {
             }
         }
         val port = serverSocket?.localPort ?: return null
-        currentBaseHostPort = "http://$ip:$port"
-        return currentBaseHostPort
+        val hostPort = "http://$ip:$port"
+        if (!loopbackOnly) currentBaseHostPort = hostPort
+        return hostPort
     }
 
     fun startAndServeLocal(uri: Uri): Pair<String, String>? {
@@ -90,6 +94,21 @@ class LocalCastMediaServer(private val context: Context) {
         }
         val url = "$base/local/${System.currentTimeMillis()}.$ext"
         return url to currentLocalMime
+    }
+
+    fun startAndServeMega(megaUrl: String, loopbackOnly: Boolean = false): Pair<String, String>? {
+        val resolved = app.safeskip.player.mega.MegaNzResolver.resolve(megaUrl) ?: return null
+        val base = ensureStarted(loopbackOnly = loopbackOnly) ?: return null
+        currentMegaFile = resolved
+        val lower = resolved.fileName.lowercase()
+        val mime = when {
+            lower.endsWith(".webm") -> "video/webm"
+            lower.endsWith(".mkv") -> "video/x-matroska"
+            lower.endsWith(".mov") -> "video/quicktime"
+            else -> "video/mp4"
+        }
+        val ext = lower.substringAfterLast('.', "mp4").take(5)
+        return "$base/mega/${resolved.fileId}.$ext" to mime
     }
 
     fun startAndProxyWebStream(
@@ -117,6 +136,7 @@ class LocalCastMediaServer(private val context: Context) {
         scope = null
         acceptJob = null
         currentLocalUri = null
+        currentMegaFile = null
     }
 
     private fun handleClient(socket: Socket) {
@@ -154,7 +174,9 @@ class LocalCastMediaServer(private val context: Context) {
                 return
             }
 
-            if (rawPath.startsWith("/proxy")) {
+            if (rawPath.startsWith("/mega/")) {
+                handleMegaRequest(method, rangeHeader, out)
+            } else if (rawPath.startsWith("/proxy")) {
                 val query = rawPath.substringAfter("?", "")
                 val encodedUrl = query.split("&")
                     .firstOrNull { it.startsWith("url=") }
@@ -167,6 +189,106 @@ class LocalCastMediaServer(private val context: Context) {
                 handleProxyRequest(method, targetUrl, rangeHeader, out)
             } else {
                 handleLocalFileRequest(method, rangeHeader, out)
+            }
+        }
+    }
+
+    private fun handleMegaRequest(method: String, rangeHeader: String?, out: OutputStream) {
+        val mega = currentMegaFile
+        if (mega == null) {
+            writeSimpleResponse(out, "404 Not Found", "No MEGA media loaded")
+            return
+        }
+
+        val fileSize = mega.fileSize
+        var start = 0L
+        var end = fileSize - 1L
+        var isPartial = false
+
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
+            val spec = rangeHeader.removePrefix("bytes=").substringBefore(",").trim()
+            val bounds = spec.split("-")
+            val s = bounds.getOrNull(0)?.toLongOrNull()
+            val e = bounds.getOrNull(1)?.toLongOrNull()
+            if (s != null) {
+                start = s.coerceIn(0L, fileSize - 1L)
+                end = (e ?: (fileSize - 1L)).coerceIn(start, fileSize - 1L)
+                isPartial = true
+            } else if (e != null) {
+                start = (fileSize - e).coerceAtLeast(0L)
+                end = fileSize - 1L
+                isPartial = true
+            }
+        }
+
+        val contentLength = (end - start) + 1L
+        val lowerName = mega.fileName.lowercase()
+        val mime = when {
+            lowerName.endsWith(".webm") -> "video/webm"
+            lowerName.endsWith(".mkv") -> "video/x-matroska"
+            lowerName.endsWith(".mov") -> "video/quicktime"
+            else -> "video/mp4"
+        }
+
+        val headers = buildString {
+            if (isPartial) {
+                append("HTTP/1.1 206 Partial Content\r\n")
+                append("Content-Range: bytes $start-$end/$fileSize\r\n")
+            } else {
+                append("HTTP/1.1 200 OK\r\n")
+            }
+            append("Content-Type: $mime\r\n")
+            append("Content-Length: $contentLength\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+
+        out.write(headers.toByteArray(Charsets.UTF_8))
+        out.flush()
+        if (method == "HEAD") return
+
+        // Align to 16-byte AES-128-CTR block boundary for exact random-access decryption
+        val blockIndex = start / 16L
+        val alignedStart = blockIndex * 16L
+        var skipRemaining = (start - alignedStart).toInt()
+
+        val upstreamReq = Request.Builder()
+            .url(mega.cdnUrl)
+            .header("Range", "bytes=$alignedStart-$end")
+            .build()
+
+        val response = runCatching { httpClient.newCall(upstreamReq).execute() }.getOrNull() ?: return
+        response.use { res ->
+            if (!res.isSuccessful && res.code != 206) return
+            val cipher = app.safeskip.player.mega.MegaNzResolver.createCtrCipher(mega.aesKey, mega.nonce, blockIndex)
+            val buf = ByteArray(64 * 1024)
+            var bytesLeftToWrite = contentLength
+            try {
+                res.body?.byteStream()?.use { input ->
+                    while (bytesLeftToWrite > 0L) {
+                        val read = input.read(buf)
+                        if (read == -1) break
+                        val dec = cipher.update(buf, 0, read) ?: continue
+                        val offset = if (skipRemaining > 0) {
+                            val drop = minOf(skipRemaining, dec.size)
+                            skipRemaining -= drop
+                            drop
+                        } else {
+                            0
+                        }
+                        val avail = dec.size - offset
+                        if (avail > 0) {
+                            val toWrite = minOf(avail.toLong(), bytesLeftToWrite).toInt()
+                            out.write(dec, offset, toWrite)
+                            bytesLeftToWrite -= toWrite
+                        }
+                    }
+                    out.flush()
+                }
+            } catch (_: Exception) {
+                // Normal disconnect during seeking
             }
         }
     }

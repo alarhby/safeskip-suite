@@ -148,10 +148,38 @@ fun PlayerScreen(
     val isCastConnected = castState.isConnected
     val castDeviceName = castState.deviceName
 
-    val exoPlayer = remember(resolved.playableUrl, resolved.isWebEmbed, profile.httpHeaders) {
-        if (resolved.isWebEmbed) null
+    val isMegaSource = remember(profile.sourceUrl) {
+        app.safeskip.player.mega.MegaNzResolver.isMegaFileUrl(profile.sourceUrl)
+    }
+    val megaLocalServer = remember(isMegaSource) {
+        if (isMegaSource) app.safeskip.player.cast.LocalCastMediaServer(context.applicationContext) else null
+    }
+    var effectivePlayableUrl by remember(resolved.playableUrl, isMegaSource) {
+        mutableStateOf(if (isMegaSource) "" else resolved.playableUrl)
+    }
+
+    LaunchedEffect(profile.sourceUrl, isMegaSource) {
+        if (isMegaSource && megaLocalServer != null) {
+            showHud("جارٍ فك تشفير بث MEGA...")
+            val served = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                megaLocalServer.startAndServeMega(profile.sourceUrl, loopbackOnly = true)
+            }
+            if (served != null) {
+                effectivePlayableUrl = served.first
+            } else {
+                showHud("تعذّر فتح رابط MEGA — تأكد من الاتصال وصلاحية الرابط")
+            }
+        }
+    }
+
+    DisposableEffect(megaLocalServer) {
+        onDispose { megaLocalServer?.stop() }
+    }
+
+    val exoPlayer = remember(effectivePlayableUrl, resolved.isWebEmbed, profile.httpHeaders) {
+        if (resolved.isWebEmbed || effectivePlayableUrl.isBlank()) null
         else app.safeskip.player.player.ExoPlayerFactory.build(context, profile.httpHeaders).apply {
-            setMediaItem(MediaItem.fromUri(resolved.playableUrl))
+            setMediaItem(MediaItem.fromUri(effectivePlayableUrl))
             prepare()
             playWhenReady = !isCastConnected
         }

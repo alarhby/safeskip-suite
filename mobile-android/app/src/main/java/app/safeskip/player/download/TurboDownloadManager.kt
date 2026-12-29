@@ -214,13 +214,17 @@ class TurboDownloadManager(private val context: Context) {
                 )
             }
             try {
-                val isHls = item.sourceType == SourceType.HLS ||
-                    item.sourceUrl.contains(".m3u8", true) ||
-                    item.sourceUrl.contains("master.txt", true)
-                if (isHls) {
-                    downloadHlsParallel(item)
+                if (app.safeskip.player.mega.MegaNzResolver.isMegaFileUrl(item.sourceUrl)) {
+                    downloadMegaParallel(item)
                 } else {
-                    downloadDirectSmart(item)
+                    val isHls = item.sourceType == SourceType.HLS ||
+                        item.sourceUrl.contains(".m3u8", true) ||
+                        item.sourceUrl.contains("master.txt", true)
+                    if (isHls) {
+                        downloadHlsParallel(item)
+                    } else {
+                        downloadDirectSmart(item)
+                    }
                 }
             } catch (_: CancellationException) {
                 // Handled by pauseTask / deleteTask
@@ -335,6 +339,125 @@ class TurboDownloadManager(private val context: Context) {
                 dest.absolutePath
             }
         }
+    }
+
+    private suspend fun downloadMegaParallel(item: DownloadTaskItem) = coroutineScope {
+        val mega = app.safeskip.player.mega.MegaNzResolver.resolve(item.sourceUrl)
+            ?: error("تعذّر قراءة بيانات ملف MEGA (تأكد من صلاحية الرابط والمفتاح)")
+
+        val ext = mega.fileName.substringAfterLast('.', "mp4").lowercase().take(5)
+        val outFile = File(item.localFilePath.substringBeforeLast('.') + ".$ext")
+        outFile.parentFile?.mkdirs()
+
+        val totalBytes = mega.fileSize
+        val connections = if (totalBytes >= 2L * 1024L * 1024L) _maxConnections.value else 1
+
+        updateTask(item.id) {
+            it.copy(
+                title = mega.fileName.substringBeforeLast('.').ifBlank { it.title },
+                localFilePath = outFile.absolutePath,
+                totalBytes = totalBytes,
+                activeConnections = connections,
+            )
+        }
+
+        val downloadedCounter = AtomicLong(0L)
+        val telemetryJob = launch {
+            var lastBytes = 0L
+            var lastTime = System.currentTimeMillis()
+            while (isActive) {
+                delay(400L)
+                val now = System.currentTimeMillis()
+                val cur = downloadedCounter.get()
+                val dtMs = (now - lastTime).coerceAtLeast(1L)
+                val speed = ((cur - lastBytes) * 1000L) / dtMs
+                lastBytes = cur
+                lastTime = now
+                updateTask(item.id) {
+                    it.copy(downloadedBytes = cur, speedBytesPerSec = speed.coerceAtLeast(0L))
+                }
+            }
+        }
+
+        try {
+            RandomAccessFile(outFile, "rw").use { raf ->
+                raf.setLength(totalBytes)
+                val channel = raf.channel
+                // Align every parallel chunk boundary to 16-byte AES-CTR block boundaries!
+                val rawChunk = totalBytes / connections
+                val alignedChunk = ((rawChunk / 16L).coerceAtLeast(1L)) * 16L
+
+                val jobs = (0 until connections).map { idx ->
+                    val start = idx * alignedChunk
+                    val end = if (idx == connections - 1) totalBytes - 1L else ((idx + 1) * alignedChunk - 1L).coerceAtMost(totalBytes - 1L)
+                    async(Dispatchers.IO) {
+                        if (start > end) return@async
+                        var curPos = start
+                        var attempts = 0
+                        val buf = ByteArray(128 * 1024)
+                        while (curPos <= end) {
+                            try {
+                                val blockIndex = curPos / 16L
+                                val alignedCur = blockIndex * 16L
+                                var skipRem = (curPos - alignedCur).toInt()
+                                val cipher = app.safeskip.player.mega.MegaNzResolver.createCtrCipher(mega.aesKey, mega.nonce, blockIndex)
+                                val req = Request.Builder()
+                                    .url(mega.cdnUrl)
+                                    .header("Range", "bytes=$alignedCur-$end")
+                                    .build()
+                                httpClient.newCall(req).execute().use { res ->
+                                    if (res.code != 206 && res.code != 200) error("MEGA HTTP ${res.code}")
+                                    val input = res.body?.byteStream() ?: error("استجابة MEGA فارغة")
+                                    while (curPos <= end) {
+                                        val read = input.read(buf)
+                                        if (read == -1) break
+                                        val dec = cipher.update(buf, 0, read) ?: continue
+                                        val off = if (skipRem > 0) {
+                                            val d = minOf(skipRem, dec.size)
+                                            skipRem -= d
+                                            d
+                                        } else 0
+                                        val avail = dec.size - off
+                                        if (avail > 0) {
+                                            val toWrite = minOf(avail.toLong(), end - curPos + 1L).toInt()
+                                            val bb = ByteBuffer.wrap(dec, off, toWrite)
+                                            var writeOff = curPos
+                                            while (bb.hasRemaining()) {
+                                                writeOff += channel.write(bb, writeOff)
+                                            }
+                                            curPos += toWrite
+                                            downloadedCounter.addAndGet(toWrite.toLong())
+                                        }
+                                    }
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                attempts++
+                                if (attempts >= 3) throw e
+                                delay(600L * attempts)
+                            }
+                        }
+                    }
+                }
+                jobs.awaitAll()
+            }
+        } finally {
+            telemetryJob.cancel()
+        }
+
+        val finalSize = outFile.length()
+        updateTask(item.id) {
+            it.copy(
+                status = DownloadStatus.COMPLETED,
+                localFilePath = outFile.absolutePath,
+                downloadedBytes = finalSize,
+                totalBytes = finalSize,
+                speedBytesPerSec = 0L,
+                activeConnections = 0,
+            )
+        }
+        persistTasks()
     }
 
     private suspend fun downloadDirectSmart(item: DownloadTaskItem) = coroutineScope {

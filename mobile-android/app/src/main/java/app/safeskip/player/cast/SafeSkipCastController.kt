@@ -156,6 +156,8 @@ class SafeSkipCastController(private val context: Context) {
                     resolved.playableUrl.startsWith("file://")
 
                 when {
+                    app.safeskip.player.mega.MegaNzResolver.isMegaFileUrl(profile.sourceUrl) ->
+                        localServer.startAndServeMega(profile.sourceUrl, loopbackOnly = false)
                     isLocal -> localServer.startAndServeLocal(Uri.parse(resolved.playableUrl))
                     profile.httpHeaders.isNotEmpty() -> localServer.startAndProxyWebStream(
                         targetUrl = resolved.playableUrl,

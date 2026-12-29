@@ -150,9 +150,38 @@ fun XmlEditorScreen(
         else SourceResolver.resolve(profile.sourceUrl, serverBaseUrl, profile.sourceType)
     }
 
-    val exoPlayer = remember(resolved?.playableUrl, profile.httpHeaders) {
-        val url = resolved?.playableUrl
-        if (url.isNullOrBlank() || resolved.isWebEmbed) null
+    val isMegaSource = remember(profile.sourceUrl) {
+        app.safeskip.player.mega.MegaNzResolver.isMegaFileUrl(profile.sourceUrl)
+    }
+    val megaLocalServer = remember(isMegaSource) {
+        if (isMegaSource) app.safeskip.player.cast.LocalCastMediaServer(context.applicationContext) else null
+    }
+    var effectiveStudioUrl by remember(resolved?.playableUrl, isMegaSource) {
+        mutableStateOf(if (isMegaSource) "" else resolved?.playableUrl.orEmpty())
+    }
+
+    LaunchedEffect(profile.sourceUrl, isMegaSource) {
+        if (isMegaSource && megaLocalServer != null) {
+            statusBanner = "جارٍ تجهيز بث MEGA للاستوديو..."
+            val served = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                megaLocalServer.startAndServeMega(profile.sourceUrl, loopbackOnly = true)
+            }
+            if (served != null) {
+                effectiveStudioUrl = served.first
+                statusBanner = "بث MEGA جاهز لتحديد الفترات ✓"
+            } else {
+                statusBanner = "تعذّر فتح رابط MEGA"
+            }
+        }
+    }
+
+    DisposableEffect(megaLocalServer) {
+        onDispose { megaLocalServer?.stop() }
+    }
+
+    val exoPlayer = remember(effectiveStudioUrl, profile.httpHeaders) {
+        val url = effectiveStudioUrl
+        if (url.isBlank() || resolved?.isWebEmbed == true) null
         else ExoPlayerFactory.build(context, profile.httpHeaders).apply {
             setMediaItem(MediaItem.fromUri(url))
             prepare()
