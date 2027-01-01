@@ -448,6 +448,8 @@ fun WebBrowserScreen(
     castController: SafeSkipCastController,
     castState: CastPlaybackState,
     activeDownloadsCount: Int,
+    externalUrlToOpen: String? = null,
+    onExternalUrlConsumed: () -> Unit = {},
     onPlayExtracted: (SafeSkipProfile) -> Unit,
     onOpenInXmlStudio: (SafeSkipProfile) -> Unit,
     onAddToPlaylist: (playlistId: String, item: SafeSkipProfile) -> Unit,
@@ -473,7 +475,7 @@ fun WebBrowserScreen(
         mutableStateListOf(
             BrowserTabModel(
                 id = "tab_initial",
-                initialUrl = browserRepo.getLastUrl(),
+                initialUrl = externalUrlToOpen ?: browserRepo.getLastUrl(),
             )
         )
     }
@@ -849,6 +851,15 @@ fun WebBrowserScreen(
         activeTab.webView?.loadUrl(target)
         if (!activeTab.isIncognito) browserRepo.saveLastUrl(target)
         focusManager.clearFocus()
+    }
+
+    LaunchedEffect(externalUrlToOpen) {
+        if (!externalUrlToOpen.isNullOrBlank()) {
+            if (activeTab.url != externalUrlToOpen) {
+                navigateActiveTab(externalUrlToOpen)
+            }
+            onExternalUrlConsumed()
+        }
     }
 
     fun openNewTab(url: String = "https://www.google.com", incognito: Boolean = false) {

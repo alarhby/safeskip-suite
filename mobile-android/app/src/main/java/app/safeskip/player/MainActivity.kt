@@ -1,6 +1,7 @@
 package app.safeskip.player
 
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
@@ -32,6 +33,8 @@ import app.safeskip.player.data.LibraryRepository
 import app.safeskip.player.data.PlaylistRepository
 import app.safeskip.player.download.DownloadStatus
 import app.safeskip.player.download.TurboDownloadManager
+import app.safeskip.player.intent.IncomingAction
+import app.safeskip.player.intent.IncomingIntentParser
 import app.safeskip.player.model.SafeSkipProfile
 import app.safeskip.player.model.SourceType
 import app.safeskip.player.ui.DownloadsScreen
@@ -49,18 +52,35 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private var inPipModeState = mutableStateOf(false)
+    private var incomingActionState = mutableStateOf<IncomingAction?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIncomingIntent(intent)
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 SafeSkipTheme {
                     SafeSkipAppRoot(
                         isInPipMode = inPipModeState.value,
+                        incomingAction = incomingActionState.value,
+                        onIncomingActionConsumed = { incomingActionState.value = null },
                         onEnterPip = { enterSafeSkipPip() },
                     )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val parsed = IncomingIntentParser.parse(this, intent)
+        if (parsed != null) {
+            incomingActionState.value = parsed
         }
     }
 
@@ -91,6 +111,8 @@ private enum class HomeTab {
 @Composable
 private fun SafeSkipAppRoot(
     isInPipMode: Boolean,
+    incomingAction: IncomingAction?,
+    onIncomingActionConsumed: () -> Unit,
     onEnterPip: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -125,9 +147,28 @@ private fun SafeSkipAppRoot(
     var playlists by remember { mutableStateOf(playlistRepo.loadPlaylists()) }
     var activeProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
     var studioProfile by remember { mutableStateOf<SafeSkipProfile?>(null) }
+    var pendingBrowserUrl by remember { mutableStateOf<String?>(null) }
     var showDownloadsScreen by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(incomingAction?.eventId) {
+        when (incomingAction) {
+            is IncomingAction.PlayProfile -> {
+                showDownloadsScreen = false
+                activeProfile = incomingAction.profile
+                onIncomingActionConsumed()
+            }
+            is IncomingAction.OpenInBrowser -> {
+                activeProfile = null
+                showDownloadsScreen = false
+                selectedTab = HomeTab.BROWSER
+                pendingBrowserUrl = incomingAction.url
+                onIncomingActionConsumed()
+            }
+            null -> Unit
+        }
+    }
 
     fun syncLibrary() {
         scope.launch {
@@ -306,6 +347,8 @@ private fun SafeSkipAppRoot(
                             castController = castController,
                             castState = castState,
                             activeDownloadsCount = activeDownloadsCount,
+                            externalUrlToOpen = pendingBrowserUrl,
+                            onExternalUrlConsumed = { pendingBrowserUrl = null },
                             onPlayExtracted = { extracted ->
                                 activeProfile = extracted
                             },
