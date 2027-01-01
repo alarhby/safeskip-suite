@@ -243,6 +243,7 @@ private fun SafeSkipAppRoot(
             serverBaseUrl = serverUrl,
             castController = castController,
             castState = castState,
+            playlists = playlists,
             isInPipMode = isInPipMode,
             onEnterPip = onEnterPip,
             onBack = { activeProfile = null },
@@ -255,6 +256,12 @@ private fun SafeSkipAppRoot(
                         if (iv.id == intervalId) iv.copy(enabled = !iv.enabled) else iv
                     },
                 )
+            },
+            onAddToPlaylist = { plId, item ->
+                playlists = playlistRepo.addItemToPlaylist(playlists, plId, item)
+            },
+            onCreatePlaylist = { name ->
+                playlists = playlistRepo.createPlaylist(playlists, name)
             },
         )
     } else if (showDownloadsScreen) {
